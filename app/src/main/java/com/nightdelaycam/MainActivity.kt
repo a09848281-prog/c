@@ -132,7 +132,7 @@ class MainActivity : android.app.Activity() {
                 if (frame != null) {
                     // Never alternate between AI-enhanced and raw frames. When AI is enabled,
                     // hold the last processed image until the next enhanced frame is ready.
-                    val bytes = if (aiStrength > 0) frame.enhancedJpeg else frame.originalJpeg
+                    val bytes = frame.enhancedJpeg
                     if (bytes != null &&
                         (frame.timestampMs != lastDisplayedTimestamp || bytes !== lastDisplayedBytes)
                     ) {
