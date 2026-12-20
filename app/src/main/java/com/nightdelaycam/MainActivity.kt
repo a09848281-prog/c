@@ -397,7 +397,7 @@ class MainActivity : android.app.Activity() {
         root.addView(playbackRow)
 
         section(root, "暗所補正 AI")
-        aiText = label("Zero-DCE 強度  75%", 14f, true)
+        aiText = label("暗所AI補正  " + DEFAULT_AI_STRENGTH + "%", 14f, true)
         root.addView(aiText)
         aiSeek = SeekBar(this).apply {
             max = 100
@@ -406,7 +406,7 @@ class MainActivity : android.app.Activity() {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (fromUser) {
                         aiStrength = progress
-                        aiText.text = "Zero-DCE 強度  " + progress + "%"
+                        aiText.text = "暗所AI補正  " + progress + "%"
                     }
                 }
                 override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
@@ -414,7 +414,7 @@ class MainActivity : android.app.Activity() {
             })
         }
         root.addView(aiSeek)
-        root.addView(label("暗さに応じて4〜12枚を合成。動きがある領域は残像を避けるため合成から除外します。AI 0%でもフレーム合成と基本補正は継続します。", 10f, false))
+        root.addView(label("NAFNet AI・複数フレーム合成・輝度/色ノイズ分離低減・自動シャドウ補正を併用。動く部分は残像を避けて合成から除外します。", 10f, false))
 
         section(root, "撮影設定")
         val cameraRow = LinearLayout(this).apply {
@@ -713,7 +713,7 @@ class MainActivity : android.app.Activity() {
             aeCompensationStep = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
                 ?.toFloat() ?: 0.0f
             aeCompensation = aeCompensationRange?.let { range ->
-                val twoEvSteps = if (aeCompensationStep > 0f) (2.0f / aeCompensationStep).toInt() else range.upper
+                val twoEvSteps = if (aeCompensationStep > 0f) (2.5f / aeCompensationStep).toInt() else range.upper
                 twoEvSteps.coerceIn(range.lower, range.upper)
             } ?: 0
             evSeek.max = aeCompensationRange?.let { max(0, it.upper - it.lower) } ?: 0
@@ -802,7 +802,7 @@ class MainActivity : android.app.Activity() {
                                 )
                                 val liftedNv21 = frameBytes.copyOf()
                                 try {
-                                    NightImageFilters.brightenNv21(liftedNv21, width, height)
+                                    NightImageFilters.spatialDenoiseNv21(liftedNv21, width, height)\n                                    NightImageFilters.brightenNv21(liftedNv21, width, height)
                                     val brightJpeg = nv21ToJpeg(
                                         liftedNv21, width, height, ENHANCED_JPEG_QUALITY
                                     )
