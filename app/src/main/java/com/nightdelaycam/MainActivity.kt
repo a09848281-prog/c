@@ -22,19 +22,25 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Range
 import android.util.Size
 import android.view.Gravity
 import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
+import android.widget.Toast
 import java.io.ByteArrayOutputStream
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 class MainActivity : android.app.Activity() {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -50,63 +56,131 @@ class MainActivity : android.app.Activity() {
     private var imageReader: ImageReader? = null
     private var repeatingRequest: CaptureRequest.Builder? = null
     private var selectedCameraId: String? = null
+    private var selectedSize = Size(1280, 720)
 
     private var cameraWanted = false
     private var activityResumed = false
     private var cameraOpening = false
+    private var cameraTimestampRealtime = false
     private var torchEnabled = false
     private var flashAvailable = false
-    private var cameraTimestampIsRealtime = false
-    private var delaySeconds = 5
+    private var manualExposureSupported = false
+    private var sensitivityRange: Range<Int>? = null
+    private var exposureRange: Range<Long>? = null
+    private var manualExposure = false
+    private var manualIso = 400
+    private var manualExposureNs = 8_000_000L
     private var targetFps = 15
-    private var lastSubmittedTimestamp = -1L
+    private var delaySeconds = 5
+    private var aiStrength = DEFAULT_AI_STRENGTH
+
+    private var playbackPlaying = true
+    private var playbackCursorMs: Long? = null
+    private var timelineTracking = false
+    private var lastTickMs = 0L
     private var lastDisplayedTimestamp = -1L
+    private var lastDisplayedBytes: ByteArray? = null
     private var lastBitmap: Bitmap? = null
+    private var lastRecordedTimestamp = -1L
+    private var recorderStartTimestampMs = 0L
+    private var recorder: DelayedMp4Recorder? = null
+    private var pendingAudioPermission = false
+
+    private var nightProcessor: NightProcessingEngine? = null
 
     private lateinit var previewImage: ImageView
     private lateinit var statusText: TextView
+    private lateinit var processingText: TextView
     private lateinit var delayText: TextView
-    private lateinit var torchButton: Button
+    private lateinit var timelineText: TextView
+    private lateinit var aiText: TextView
+    private lateinit var exposureText: TextView
+    private lateinit var fpsText: TextView
+    private lateinit var fpsSpinner: Spinner
+    private lateinit var recordModeSpinner: Spinner
+    private lateinit var timelineSeek: SeekBar
+    private lateinit var aiSeek: SeekBar
+    private lateinit var isoSeek: SeekBar
+    private lateinit var exposureSeek: SeekBar
     private lateinit var startButton: Button
+    private lateinit var torchButton: Button
+    private lateinit var manualButton: Button
+    private lateinit var playButton: Button
+    private lateinit var recordButton: Button
+    private lateinit var audioCheck: CheckBox
 
     private val fpsOptions = listOf(15, 20, 24, 30)
 
     private val playbackTicker = object : Runnable {
         override fun run() {
+            val now = SystemClock.elapsedRealtime()
+            val delta = if (lastTickMs == 0L) 40L else (now - lastTickMs).coerceIn(15L, 120L)
+            lastTickMs = now
             if (cameraWanted) {
-                val targetTimestamp = SystemClock.elapsedRealtime() - delaySeconds * 1_000L
-                val frame = frameBuffer.frameAtOrBefore(targetTimestamp)
-                if (frame != null && frame.timestampMs != lastSubmittedTimestamp) {
-                    lastSubmittedTimestamp = frame.timestampMs
-                    val frameBytes = frame.jpeg
-                    decoderHandler?.post {
-                        val decoded = BitmapFactory.decodeByteArray(frameBytes, 0, frameBytes.size)
-                        if (decoded != null) {
-                            mainHandler.post {
-                                if (!isFinishing && cameraWanted &&
-                                    frame.timestampMs > lastDisplayedTimestamp
-                                ) {
-                                    previewImage.setImageBitmap(decoded)
-                                    lastDisplayedTimestamp = frame.timestampMs
-                                    lastBitmap?.recycle()
-                                    lastBitmap = decoded
-                                } else {
-                                    decoded.recycle()
+                val liveTarget = now - delaySeconds * 1_000L
+                if (playbackPlaying) {
+                    val current = playbackCursorMs ?: liveTarget
+                    playbackCursorMs = min(liveTarget, current + delta)
+                }
+                val cursor = playbackCursorMs ?: liveTarget
+                val frame = frameBuffer.frameAtOrBefore(cursor)
+                if (frame != null) {
+                    val useEnhanced = aiStrength > 0
+                    val bytes = frame.preferredJpeg(useEnhanced)
+                    if (frame.timestampMs != lastDisplayedTimestamp || bytes !== lastDisplayedBytes) {
+                        lastDisplayedTimestamp = frame.timestampMs
+                        lastDisplayedBytes = bytes
+                        decoderHandler?.post {
+                            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            if (decoded != null) {
+                                mainHandler.post {
+                                    if (!isFinishing && cameraWanted) {
+                                        previewImage.setImageBitmap(decoded)
+                                        lastBitmap?.recycle()
+                                        lastBitmap = decoded
+                                    } else {
+                                        decoded.recycle()
+                                    }
                                 }
                             }
                         }
                     }
+
+                    val activeRecorder = recorder
+                    if (activeRecorder != null && playbackPlaying &&
+                        frame.timestampMs > recorderStartTimestampMs &&
+                        frame.timestampMs != lastRecordedTimestamp
+                    ) {
+                        lastRecordedTimestamp = frame.timestampMs
+                        activeRecorder.enqueueFrame(
+                            frame.originalJpeg,
+                            frame.enhancedJpeg,
+                            frame.timestampMs
+                        )
+                    }
                 }
 
                 val bufferedMs = frameBuffer.bufferedDurationMs()
+                val oldest = frameBuffer.oldestTimestampMs()
+                val newest = frameBuffer.newestTimestampMs()
                 statusText.text = when {
                     frame == null && bufferedMs < delaySeconds * 1_000L ->
                         "遅延バッファ準備中  " + (bufferedMs / 1_000L) + "/" + delaySeconds + "秒"
                     frame == null ->
-                        "指定時刻のフレームを保持できていません。FPSを下げるか遅延を短くしてください。"
+                        "遅延対象フレームを保持できていません。FPSまたは遅延秒数を調整してください。"
                     else ->
-                        "遅延再生中  " + delaySeconds + "秒  •  " + targetFps +
-                            " FPS目標  •  " + frameBuffer.frameCount() + " frames"
+                        "遅延 " + delaySeconds + "秒  •  " + frameBuffer.frameCount() +
+                            " frames  •  " + (frameBuffer.bytesInUse() / (1024 * 1024)) + "MB"
+                }
+                if (!timelineTracking && oldest != null && newest != null) {
+                    val playableEnd = max(oldest, newest - MINIMUM_LIVE_DELAY_MS)
+                    val current = (playbackCursorMs ?: liveTarget).coerceIn(oldest, playableEnd)
+                    val span = max(1L, playableEnd - oldest)
+                    timelineSeek.progress =
+                        (((current - oldest).toDouble() / span) * timelineSeek.max).toInt()
+                    timelineText.text = "再生位置  " + formatClock(current - oldest) +
+                        " / " + formatClock(playableEnd - oldest) +
+                        if (playbackPlaying) "  •  再生中" else "  •  一時停止"
                 }
             }
             mainHandler.postDelayed(this, 40L)
@@ -117,6 +191,9 @@ class MainActivity : android.app.Activity() {
         super.onCreate(savedInstanceState)
         buildUi()
         ensureWorkerThreads()
+        nightProcessor = NightProcessingEngine(this, frameBuffer) { message ->
+            runOnUiThread { processingText.text = message }
+        }
         mainHandler.post(playbackTicker)
     }
 
@@ -128,7 +205,8 @@ class MainActivity : android.app.Activity() {
 
     override fun onPause() {
         activityResumed = false
-        stopCapture(clearBuffer = true)
+        stopCapture(clearBuffer = false)
+        stopRecording()
         super.onPause()
     }
 
@@ -136,6 +214,8 @@ class MainActivity : android.app.Activity() {
         cameraWanted = false
         mainHandler.removeCallbacks(playbackTicker)
         stopCapture(clearBuffer = true)
+        nightProcessor?.close()
+        nightProcessor = null
         decoderThread?.quitSafely()
         cameraThread?.quitSafely()
         lastBitmap?.recycle()
@@ -143,85 +223,75 @@ class MainActivity : android.app.Activity() {
     }
 
     private fun buildUi() {
-        window.statusBarColor = Color.rgb(244, 245, 247)
-        window.navigationBarColor = Color.rgb(244, 245, 247)
+        window.statusBarColor = Color.rgb(244, 246, 249)
+        window.navigationBarColor = Color.rgb(244, 246, 249)
         window.decorView.systemUiVisibility =
             View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
 
+        val scroll = ScrollView(this).apply {
+            fillViewport = true
+            setBackgroundColor(Color.rgb(244, 246, 249))
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.rgb(244, 245, 247))
-            setPadding(dp(14), dp(8), dp(14), dp(10))
+            setPadding(dp(14), dp(8), dp(14), dp(18))
         }
+        scroll.addView(root)
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val title = TextView(this).apply {
-            text = "NIGHTDELAY CAM"
-            textSize = 19f
-            setTextColor(Color.rgb(24, 31, 42))
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-        }
-        val localLabel = TextView(this).apply {
-            text = "LOCAL ONLY"
-            textSize = 10f
-            setTextColor(Color.rgb(54, 103, 85))
-        }
+        val title = label("NIGHTDELAY CAM", 19f, true)
         header.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
-        header.addView(localLabel)
+        header.addView(label("LOCAL AI  •  OFFLINE", 10f, false).apply {
+            setTextColor(Color.rgb(45, 108, 82))
+        })
         root.addView(header)
 
         val previewFrame = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
-            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f).apply {
-                topMargin = dp(9)
-                bottomMargin = dp(9)
+            layoutParams = LinearLayout.LayoutParams(-1, dp(225)).apply {
+                topMargin = dp(10)
+                bottomMargin = dp(8)
             }
         }
         previewImage = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.BLACK)
-            contentDescription = "遅延カメラ映像"
+            contentDescription = "5秒以上遅延した暗所補正カメラ映像"
         }
         previewFrame.addView(previewImage, FrameLayout.LayoutParams(-1, -1))
-        val previewHint = TextView(this).apply {
-            text = "遅延映像のみ表示"
-            textSize = 12f
+        previewFrame.addView(TextView(this).apply {
+            text = "DELAYED VIEW"
+            textSize = 10f
             setTextColor(Color.WHITE)
             setPadding(dp(8), dp(5), dp(8), dp(5))
-            setBackgroundColor(0x66000000)
+            setBackgroundColor(0x88000000.toInt())
             layoutParams = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START)
-        }
-        previewFrame.addView(previewHint)
+        })
         root.addView(previewFrame)
 
-        statusText = TextView(this).apply {
-            text = "カメラ停止中"
-            textSize = 12f
-            setTextColor(Color.rgb(50, 58, 68))
-            setPadding(0, dp(3), 0, dp(5))
-        }
+        statusText = label("カメラ停止中", 12f, false)
         root.addView(statusText)
+        processingText = label("AIモデル: 起動時にロード", 11f, false)
+        processingText.setTextColor(Color.rgb(70, 91, 120))
+        root.addView(processingText)
 
-        delayText = TextView(this).apply {
-            textSize = 14f
-            setTextColor(Color.rgb(24, 31, 42))
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-        }
+        section(root, "遅延・再生")
+        delayText = label("遅延時間  5秒", 14f, true)
         root.addView(delayText)
-
         val delaySeek = SeekBar(this).apply {
             max = 25
             progress = 0
             contentDescription = "遅延秒数 5から30秒"
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    delaySeconds = 5 + progress
-                    delayText.text = "遅延時間  " + delaySeconds + "秒"
-                    lastSubmittedTimestamp = -1L
-                    lastDisplayedTimestamp = -1L
+                    if (fromUser) {
+                        delaySeconds = 5 + progress
+                        delayText.text = "遅延時間  " + delaySeconds + "秒"
+                        if (playbackPlaying) playbackCursorMs = null
+                    }
                 }
                 override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
                 override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
@@ -229,79 +299,228 @@ class MainActivity : android.app.Activity() {
         }
         root.addView(delaySeek)
 
-        val settingRow = LinearLayout(this).apply {
+        timelineText = label("再生位置  --", 12f, false)
+        root.addView(timelineText)
+        timelineSeek = SeekBar(this).apply {
+            max = 1_000
+            progress = 1_000
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    val oldest = frameBuffer.oldestTimestampMs() ?: return
+                    val newest = frameBuffer.newestTimestampMs() ?: return
+                    val end = max(oldest, newest - MINIMUM_LIVE_DELAY_MS)
+                    playbackCursorMs = oldest + ((end - oldest) * progress / max(1, max))
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                    timelineTracking = true
+                    playbackPlaying = false
+                    updatePlayButton()
+                }
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    timelineTracking = false
+                    playbackPlaying = false
+                    updatePlayButton()
+                }
+            })
+        }
+        root.addView(timelineSeek)
+
+        val playbackRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        playbackRow.addView(actionButton("−5秒") { skipPlayback(-5_000L) },
+            LinearLayout.LayoutParams(0, dp(46), 1f))
+        playButton = actionButton("一時停止") {
+            playbackPlaying = !playbackPlaying
+            updatePlayButton()
+        }
+        playbackRow.addView(playButton, LinearLayout.LayoutParams(0, dp(46), 1f))
+        playbackRow.addView(actionButton("+5秒") { skipPlayback(5_000L) },
+            LinearLayout.LayoutParams(0, dp(46), 1f))
+        playbackRow.addView(actionButton("最新へ") {
+            playbackCursorMs = null
+            playbackPlaying = true
+            updatePlayButton()
+        }, LinearLayout.LayoutParams(0, dp(46), 1f))
+        root.addView(playbackRow)
+
+        section(root, "暗所補正 AI")
+        aiText = label("Zero-DCE 強度  75%", 14f, true)
+        root.addView(aiText)
+        aiSeek = SeekBar(this).apply {
+            max = 100
+            progress = DEFAULT_AI_STRENGTH
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        aiStrength = progress
+                        aiText.text = "Zero-DCE 強度  " + progress + "%"
+                    }
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            })
+        }
+        root.addView(aiSeek)
+        root.addView(label("暗さに応じて4〜12枚を合成。動きがある領域は残像を避けるため合成から除外します。AI 0%でもフレーム合成と基本補正は継続します。", 10f, false))
+
+        section(root, "撮影設定")
+        val cameraRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val fpsSpinner = Spinner(this).apply {
+        fpsSpinner = Spinner(this).apply {
             adapter = ArrayAdapter(
                 this@MainActivity,
                 android.R.layout.simple_spinner_dropdown_item,
-                fpsOptions.map { it.toString() + " FPS" }
+                fpsOptions.map { it.toString() + " FPS目標" }
             )
             setSelection(0)
             onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(
-                    parent: android.widget.AdapterView<*>?,
-                    view: View?,
-                    position: Int,
-                    id: Long
-                ) {
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
                     targetFps = fpsOptions[position]
                     updateRepeatingRequest()
                 }
                 override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
             }
         }
-        settingRow.addView(fpsSpinner, LinearLayout.LayoutParams(0, dp(48), 1f))
+        cameraRow.addView(fpsSpinner, LinearLayout.LayoutParams(0, dp(48), 1f))
+        torchButton = actionButton("LED OFF") {
+            torchEnabled = !torchEnabled
+            updateRepeatingRequest()
+            updateTorchButton()
+        }
+        cameraRow.addView(torchButton, LinearLayout.LayoutParams(0, dp(48), 1f))
+        root.addView(cameraRow)
 
-        torchButton = Button(this).apply {
-            text = "LED OFF"
-            isAllCaps = false
-            setOnClickListener {
-                torchEnabled = !torchEnabled
+        manualButton = actionButton("露出: AUTO") {
+            if (!manualExposureSupported) {
+                Toast.makeText(this, "このカメラは手動ISO/露出に非対応です", Toast.LENGTH_SHORT).show()
+            } else {
+                manualExposure = !manualExposure
+                updateManualControls()
                 updateRepeatingRequest()
-                text = if (torchEnabled) "LED ON" else "LED OFF"
             }
         }
-        settingRow.addView(torchButton, LinearLayout.LayoutParams(-2, dp(48)))
-        root.addView(settingRow)
+        root.addView(manualButton, LinearLayout.LayoutParams(-1, dp(46)))
+        exposureText = label("ISO 400  •  シャッター 8ms", 12f, false)
+        root.addView(exposureText)
+        isoSeek = SeekBar(this).apply {
+            max = 1_000
+            progress = 250
+            isEnabled = false
+            setOnSeekBarChangeListener(simpleSeekListener { progress ->
+                val range = sensitivityRange ?: return@simpleSeekListener
+                manualIso = range.lower + ((range.upper - range.lower) * progress / max)
+                updateExposureLabel()
+                updateRepeatingRequest()
+            })
+        }
+        root.addView(isoSeek)
+        exposureSeek = SeekBar(this).apply {
+            max = 1_000
+            progress = 80
+            isEnabled = false
+            setOnSeekBarChangeListener(simpleSeekListener { progress ->
+                val range = exposureRange ?: return@simpleSeekListener
+                val upper = min(range.upper, MAX_MANUAL_EXPOSURE_NS)
+                manualExposureNs = range.lower + ((upper - range.lower) * progress / max)
+                updateExposureLabel()
+                updateRepeatingRequest()
+            })
+        }
+        root.addView(exposureSeek)
 
-        startButton = Button(this).apply {
-            text = "カメラ開始"
-            isAllCaps = false
-            setOnClickListener {
-                if (cameraWanted) {
-                    cameraWanted = false
-                    stopCapture(clearBuffer = true)
-                    text = "カメラ開始"
-                    statusText.text = "カメラ停止中"
+        section(root, "MP4録画")
+        recordModeSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                listOf("Enhanced", "Original", "Both（左右比較）")
+            )
+        }
+        root.addView(recordModeSpinner)
+        audioCheck = CheckBox(this).apply {
+            text = "マイク音声をAACで録音"
+            isChecked = false
+        }
+        root.addView(audioCheck)
+        recordButton = actionButton("録画開始") { toggleRecording() }
+        root.addView(recordButton, LinearLayout.LayoutParams(-1, dp(50)))
+        root.addView(label("録画は遅延再生中の映像をH.264に変換します。Bothは1本の左右比較MP4にします。録画開始直後は遅延秒数分、映像が追いつくまで待ちます。", 10f, false))
+
+        startButton = actionButton("カメラ開始") {
+            if (cameraWanted) {
+                cameraWanted = false
+                stopRecording()
+                stopCapture(clearBuffer = true)
+                playbackCursorMs = null
+                startButton.text = "カメラ開始"
+                statusText.text = "カメラ停止中"
+            } else {
+                cameraWanted = true
+                startButton.text = "カメラ停止"
+                if (hasCameraPermission()) {
+                    if (activityResumed) openCamera()
                 } else {
-                    cameraWanted = true
-                    text = "カメラ停止"
-                    if (hasCameraPermission()) {
-                        if (activityResumed) openCamera()
-                    } else {
-                        requestCameraPermission()
-                    }
+                    requestPermissions(arrayOf(Manifest.permission.CAMERA), REQUEST_CAMERA_PERMISSION)
                 }
             }
         }
-        root.addView(startButton, LinearLayout.LayoutParams(-1, dp(50)).apply {
-            topMargin = dp(6)
+        root.addView(startButton, LinearLayout.LayoutParams(-1, dp(52)).apply {
+            topMargin = dp(12)
+        })
+        root.addView(label("試作版  •  完全ローカル処理  •  AIモデルはアプリ内に同梱", 10f, false).apply {
+            gravity = Gravity.CENTER
         })
 
-        val note = TextView(this).apply {
-            text = "試作 v0.1  •  端末内処理  •  AI補正/MP4録画は次段階"
-            textSize = 10f
-            setTextColor(Color.rgb(100, 107, 117))
-            gravity = Gravity.CENTER
-            setPadding(0, dp(7), 0, 0)
-        }
-        root.addView(note)
-        setContentView(root)
+        setContentView(scroll)
         delayText.text = "遅延時間  " + delaySeconds + "秒"
+        updatePlayButton()
+        updateExposureLabel()
     }
+
+    private fun simpleSeekListener(onChange: (Int) -> Unit) =
+        object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) onChange(progress)
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+        }
+
+    private fun label(textValue: String, size: Float, bold: Boolean): TextView =
+        TextView(this).apply {
+            text = textValue
+            textSize = size
+            setTextColor(Color.rgb(30, 38, 50))
+            if (bold) typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(0, dp(4), 0, dp(4))
+        }
+
+    private fun section(parent: LinearLayout, textValue: String) {
+        parent.addView(TextView(this).apply {
+            text = textValue
+            textSize = 14f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(Color.rgb(38, 66, 104))
+            setPadding(0, dp(12), 0, dp(5))
+        })
+        val divider = View(this).apply {
+            setBackgroundColor(Color.rgb(218, 224, 232))
+            layoutParams = LinearLayout.LayoutParams(-1, dp(1))
+        }
+        parent.addView(divider)
+    }
+
+    private fun actionButton(textValue: String, action: () -> Unit): Button =
+        Button(this).apply {
+            text = textValue
+            isAllCaps = false
+            setOnClickListener { action() }
+        }
 
     private fun ensureWorkerThreads() {
         if (cameraThread == null) {
@@ -317,11 +536,10 @@ class MainActivity : android.app.Activity() {
     private fun hasCameraPermission(): Boolean =
         checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
-    private fun requestCameraPermission() {
-        requestPermissions(arrayOf(Manifest.permission.CAMERA), REQUEST_CAMERA_PERMISSION)
-    }
+    private fun hasAudioPermission(): Boolean =
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-    @Deprecated("Deprecated by Android; callback remains compatible with API 30+")
+    @Deprecated("Callback retained for compatibility with the target API")
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
@@ -336,6 +554,18 @@ class MainActivity : android.app.Activity() {
                 startButton.text = "カメラ開始"
                 statusText.text = "カメラ権限が必要です"
             }
+        } else if (requestCode == REQUEST_AUDIO_PERMISSION) {
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (pendingAudioPermission && granted) {
+                pendingAudioPermission = false
+                beginRecording()
+            } else {
+                pendingAudioPermission = false
+                audioCheck.isChecked = false
+                Toast.makeText(this, "マイク権限がないため映像のみ録画します", Toast.LENGTH_LONG).show()
+                beginRecording()
+            }
         }
     }
 
@@ -343,7 +573,6 @@ class MainActivity : android.app.Activity() {
         if (!cameraWanted || !activityResumed || cameraDevice != null ||
             cameraOpening || !hasCameraPermission()
         ) return
-
         ensureWorkerThreads()
         val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         try {
@@ -353,37 +582,44 @@ class MainActivity : android.app.Activity() {
             } ?: manager.cameraIdList.firstOrNull()
 
             if (cameraId == null) {
-                statusText.text = "利用可能なカメラがありません"
                 cameraWanted = false
                 startButton.text = "カメラ開始"
+                statusText.text = "利用可能なカメラがありません"
                 return
             }
 
             selectedCameraId = cameraId
             val characteristics = manager.getCameraCharacteristics(cameraId)
-            cameraTimestampIsRealtime =
+            cameraTimestampRealtime =
                 characteristics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
                     CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
             flashAvailable = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-            torchButton.isEnabled = flashAvailable
-            if (!flashAvailable) {
-                torchEnabled = false
-                torchButton.text = "LED非対応"
-            }
+            torchEnabled = false
+            updateTorchButton()
+
+            val capabilities = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                ?.toList().orEmpty()
+            sensitivityRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            exposureRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            manualExposureSupported =
+                capabilities.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) &&
+                    sensitivityRange != null && exposureRange != null
+            manualExposure = false
+            manualButton.isEnabled = manualExposureSupported
+            updateManualControls()
 
             val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            val outputSizes = map?.getOutputSizes(ImageFormat.YUV_420_888)
-            if (outputSizes.isNullOrEmpty()) {
-                statusText.text = "YUVカメラ出力に対応していません"
+            val sizes = map?.getOutputSizes(ImageFormat.YUV_420_888)
+            if (sizes.isNullOrEmpty()) {
                 cameraWanted = false
                 startButton.text = "カメラ開始"
+                statusText.text = "YUVカメラ出力に対応していません"
                 return
             }
-
-            val chosenSize = chooseOutputSize(outputSizes.toList())
+            selectedSize = chooseOutputSize(sizes.toList())
             imageReader = ImageReader.newInstance(
-                chosenSize.width,
-                chosenSize.height,
+                selectedSize.width,
+                selectedSize.height,
                 ImageFormat.YUV_420_888,
                 4
             ).also { reader ->
@@ -393,23 +629,26 @@ class MainActivity : android.app.Activity() {
                     } catch (_: IllegalStateException) {
                         null
                     } ?: return@setOnImageAvailableListener
-
-                    val captureTimestampMs =
-                        if (cameraTimestampIsRealtime && image.timestamp > 0L) {
+                    try {
+                        val captureTimestampMs = if (cameraTimestampRealtime && image.timestamp > 0L) {
                             image.timestamp / 1_000_000L
                         } else {
                             SystemClock.elapsedRealtime()
                         }
-                    try {
                         val jpeg = imageToJpeg(image)
                         if (jpeg != null && cameraWanted) {
-                            frameBuffer.add(
+                            val accepted = frameBuffer.add(
                                 DelayFrameBuffer.Frame(captureTimestampMs, jpeg),
                                 nowMs = SystemClock.elapsedRealtime()
                             )
+                            if (accepted) {
+                                nightProcessor?.onCapturedFrame(captureTimestampMs, aiStrength)
+                            }
                         }
+                    } catch (_: OutOfMemoryError) {
+                        runOnUiThread { statusText.text = "メモリ不足。解像度/FPSを下げてください。" }
                     } catch (_: Exception) {
-                        // Ignore a dropped frame; keep the capture loop alive.
+                        // A dropped image does not terminate the camera callback.
                     } finally {
                         image.close()
                     }
@@ -425,7 +664,7 @@ class MainActivity : android.app.Activity() {
                         return
                     }
                     cameraDevice = camera
-                    createCaptureSession(chosenSize)
+                    createCaptureSession()
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
@@ -434,7 +673,7 @@ class MainActivity : android.app.Activity() {
                     if (cameraDevice == camera) cameraDevice = null
                     runOnUiThread {
                         cameraWanted = false
-                        stopCapture(clearBuffer = true)
+                        stopCapture(clearBuffer = false)
                         startButton.text = "カメラ開始"
                         statusText.text = "カメラ接続が切断されました"
                     }
@@ -446,33 +685,33 @@ class MainActivity : android.app.Activity() {
                     if (cameraDevice == camera) cameraDevice = null
                     runOnUiThread {
                         cameraWanted = false
-                        stopCapture(clearBuffer = true)
+                        stopCapture(clearBuffer = false)
                         startButton.text = "カメラ開始"
                         statusText.text = "カメラエラー: " + error
                     }
                 }
             }, cameraHandler)
-            statusText.text = "カメラを起動しています  •  " +
-                chosenSize.width + "×" + chosenSize.height
+            statusText.text = "カメラ起動中  •  " +
+                selectedSize.width + "×" + selectedSize.height
         } catch (error: SecurityException) {
             cameraWanted = false
-            stopCapture(clearBuffer = true)
+            stopCapture(clearBuffer = false)
             startButton.text = "カメラ開始"
             statusText.text = "カメラ権限を確認してください"
         } catch (error: CameraAccessException) {
             cameraWanted = false
-            stopCapture(clearBuffer = true)
+            stopCapture(clearBuffer = false)
             startButton.text = "カメラ開始"
             statusText.text = "カメラを開けません: " + error.reason
         } catch (error: Exception) {
             cameraWanted = false
-            stopCapture(clearBuffer = true)
+            stopCapture(clearBuffer = false)
             startButton.text = "カメラ開始"
             statusText.text = "起動失敗: " + error.javaClass.simpleName
         }
     }
 
-    private fun createCaptureSession(size: Size) {
+    private fun createCaptureSession() {
         val camera = cameraDevice ?: return
         val surface = imageReader?.surface ?: return
         try {
@@ -489,19 +728,20 @@ class MainActivity : android.app.Activity() {
                             val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                                 addTarget(surface)
                                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                             }
                             repeatingRequest = request
-                            applyFrameRate(request)
-                            applyTorch(request)
+                            updateRequestParameters(request)
                             session.setRepeatingRequest(request.build(), null, cameraHandler)
                             runOnUiThread {
-                                statusText.text = "撮影中  •  " + size.width + "×" +
-                                    size.height + "  •  " + targetFps + " FPS目標"
+                                statusText.text = "撮影中  •  " + selectedSize.width + "×" +
+                                    selectedSize.height + "  •  " + targetFps + " FPS目標"
                             }
-                        } catch (error: CameraAccessException) {
+                        } catch (error: Exception) {
                             runOnUiThread {
-                                statusText.text = "撮影設定エラー: " + error.reason
+                                cameraWanted = false
+                                stopCapture(clearBuffer = false)
+                                startButton.text = "カメラ開始"
+                                statusText.text = "撮影設定失敗: " + error.javaClass.simpleName
                             }
                         }
                     }
@@ -510,7 +750,7 @@ class MainActivity : android.app.Activity() {
                         session.close()
                         runOnUiThread {
                             cameraWanted = false
-                            stopCapture(clearBuffer = true)
+                            stopCapture(clearBuffer = false)
                             startButton.text = "カメラ開始"
                             statusText.text = "カメラ出力セッションを作成できません"
                         }
@@ -518,55 +758,58 @@ class MainActivity : android.app.Activity() {
                 },
                 cameraHandler
             )
-        } catch (error: CameraAccessException) {
-            runOnUiThread {
-                cameraWanted = false
-                stopCapture(clearBuffer = true)
-                startButton.text = "カメラ開始"
-                statusText.text = "セッション作成失敗: " + error.reason
-            }
+        } catch (error: Exception) {
+            cameraWanted = false
+            stopCapture(clearBuffer = false)
+            startButton.text = "カメラ開始"
+            statusText.text = "セッション作成失敗: " + error.javaClass.simpleName
         }
     }
 
     private fun chooseOutputSize(sizes: List<Size>): Size {
-        val targetRatio = 16.0 / 9.0
-        return sizes.minWithOrNull(
-            compareBy<Size> { abs(it.width.toDouble() / it.height - targetRatio) }
-                .thenBy { abs(it.width * it.height - 1280 * 720) }
+        val usable = sizes.filter { it.width % 2 == 0 && it.height % 2 == 0 }
+        val pool = if (usable.isNotEmpty()) usable else sizes
+        return pool.minWithOrNull(
+            compareBy<Size> { abs(it.width.toDouble() / it.height - 16.0 / 9.0) }
+                .thenBy { abs(it.width - 1280) + abs(it.height - 720) }
         ) ?: Size(1280, 720)
-    }
-
-    private fun applyFrameRate(request: CaptureRequest.Builder) {
-        val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val cameraId = selectedCameraId ?: return
-        val characteristics = manager.getCameraCharacteristics(cameraId)
-        val ranges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-            ?.toList().orEmpty()
-        if (ranges.isEmpty()) return
-
-        val containing = ranges.filter { it.lower <= targetFps && it.upper >= targetFps }
-        val selected = if (containing.isNotEmpty()) {
-            containing.minByOrNull { (it.upper - it.lower) + abs(it.upper - targetFps) }
-        } else {
-            ranges.minByOrNull { abs(it.lower - targetFps) + abs(it.upper - targetFps) }
-        }
-        if (selected != null) request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, selected)
     }
 
     private fun updateRepeatingRequest() {
         val session = captureSession ?: return
         val request = repeatingRequest ?: return
         try {
-            applyFrameRate(request)
-            applyTorch(request)
+            updateRequestParameters(request)
             session.setRepeatingRequest(request.build(), null, cameraHandler)
-            statusText.text = "撮影設定更新  •  " + targetFps + " FPS目標"
-        } catch (error: CameraAccessException) {
-            statusText.text = "設定更新エラー: " + error.reason
+        } catch (error: Exception) {
+            statusText.text = "撮影設定更新エラー: " + error.javaClass.simpleName
         }
     }
 
-    private fun applyTorch(request: CaptureRequest.Builder) {
+    private fun updateRequestParameters(request: CaptureRequest.Builder) {
+        val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val id = selectedCameraId ?: return
+        val chars = manager.getCameraCharacteristics(id)
+        request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+        if (manualExposure && manualExposureSupported) {
+            val iso = sensitivityRange?.let { manualIso.coerceIn(it.lower, it.upper) } ?: manualIso
+            val exposure = exposureRange?.let { manualExposureNs.coerceIn(it.lower, it.upper) }
+                ?: manualExposureNs
+            request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            request.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+            request.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure)
+            request.set(
+                CaptureRequest.SENSOR_FRAME_DURATION,
+                max(exposure, 1_000_000_000L / targetFps.coerceAtLeast(1))
+            )
+        } else {
+            request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                ?.toList().orEmpty()
+            chooseFpsRange(ranges)?.let {
+                request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+            }
+        }
         request.set(
             CaptureRequest.FLASH_MODE,
             if (torchEnabled && flashAvailable) CaptureRequest.FLASH_MODE_TORCH
@@ -574,12 +817,56 @@ class MainActivity : android.app.Activity() {
         )
     }
 
+    private fun chooseFpsRange(ranges: List<Range<Int>>): Range<Int>? {
+        if (ranges.isEmpty()) return null
+        val containing = ranges.filter { it.lower <= targetFps && it.upper >= targetFps }
+        return if (containing.isNotEmpty()) {
+            containing.minByOrNull { (it.upper - it.lower) + abs(it.upper - targetFps) }
+        } else {
+            ranges.minByOrNull { abs(it.lower - targetFps) + abs(it.upper - targetFps) }
+        }
+    }
+
+    private fun updateManualControls() {
+        manualButton.text = if (manualExposure) "露出: MANUAL" else "露出: AUTO"
+        isoSeek.isEnabled = manualExposure && manualExposureSupported
+        exposureSeek.isEnabled = manualExposure && manualExposureSupported
+        if (manualExposureSupported) {
+            val iso = sensitivityRange!!
+            val exp = exposureRange!!
+            manualIso = manualIso.coerceIn(iso.lower, iso.upper)
+            manualExposureNs = manualExposureNs.coerceIn(exp.lower, exp.upper)
+            isoSeek.progress = (((manualIso - iso.lower).toDouble() /
+                max(1, iso.upper - iso.lower)) * isoSeek.max).toInt()
+            val maxExp = min(exp.upper, MAX_MANUAL_EXPOSURE_NS)
+            exposureSeek.progress = (((manualExposureNs - exp.lower).toDouble() /
+                max(1L, maxExp - exp.lower)) * exposureSeek.max).toInt()
+        }
+        updateExposureLabel()
+    }
+
+    private fun updateExposureLabel() {
+        exposureText.text = "ISO " + manualIso + "  •  シャッター " +
+            String.format(java.util.Locale.US, "%.1f", manualExposureNs / 1_000_000.0) + "ms" +
+            if (manualExposure) "  •  MANUAL" else "  •  AUTO"
+    }
+
+    private fun updateTorchButton() {
+        if (!::torchButton.isInitialized) return
+        torchButton.isEnabled = flashAvailable
+        torchButton.text = when {
+            !flashAvailable -> "LED非対応"
+            torchEnabled -> "LED ON"
+            else -> "LED OFF"
+        }
+    }
+
     private fun imageToJpeg(image: Image): ByteArray? {
         val width = image.width
         val height = image.height
+        if (width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0) return null
         val planes = image.planes
         if (planes.size < 3) return null
-
         val ySize = width * height
         val nv21 = ByteArray(ySize + ySize / 2)
         val yPlane = planes[0]
@@ -591,33 +878,108 @@ class MainActivity : android.app.Activity() {
         val yBase = yBuffer.position()
         val uBase = uBuffer.position()
         val vBase = vBuffer.position()
-
-        var outputIndex = 0
+        var out = 0
         for (row in 0 until height) {
             val rowStart = yBase + row * yPlane.rowStride
             for (column in 0 until width) {
-                nv21[outputIndex++] = yBuffer.get(rowStart + column * yPlane.pixelStride)
+                val index = rowStart + column * yPlane.pixelStride
+                if (index >= yBuffer.limit()) return null
+                nv21[out++] = yBuffer.get(index)
             }
         }
-
         for (row in 0 until height / 2) {
             val uRow = uBase + row * uPlane.rowStride
             val vRow = vBase + row * vPlane.rowStride
             for (column in 0 until width / 2) {
-                nv21[outputIndex++] = vBuffer.get(vRow + column * vPlane.pixelStride)
-                nv21[outputIndex++] = uBuffer.get(uRow + column * uPlane.pixelStride)
+                val ui = uRow + column * uPlane.pixelStride
+                val vi = vRow + column * vPlane.pixelStride
+                if (ui >= uBuffer.limit() || vi >= vBuffer.limit()) return null
+                nv21[out++] = vBuffer.get(vi)
+                nv21[out++] = uBuffer.get(ui)
             }
         }
-
         val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
         return ByteArrayOutputStream().use { stream ->
-            val success = yuvImage.compressToJpeg(
-                Rect(0, 0, width, height),
-                JPEG_QUALITY,
-                stream
-            )
-            if (success) stream.toByteArray() else null
+            if (yuvImage.compressToJpeg(Rect(0, 0, width, height), JPEG_QUALITY, stream)) {
+                stream.toByteArray()
+            } else null
         }
+    }
+
+    private fun skipPlayback(deltaMs: Long) {
+        val oldest = frameBuffer.oldestTimestampMs() ?: return
+        val newest = frameBuffer.newestTimestampMs() ?: return
+        val end = max(oldest, newest - MINIMUM_LIVE_DELAY_MS)
+        val current = playbackCursorMs ?: (SystemClock.elapsedRealtime() - delaySeconds * 1_000L)
+        playbackCursorMs = (current + deltaMs).coerceIn(oldest, end)
+        playbackPlaying = false
+        updatePlayButton()
+    }
+
+    private fun updatePlayButton() {
+        if (::playButton.isInitialized) {
+            playButton.text = if (playbackPlaying) "一時停止" else "再生"
+        }
+    }
+
+    private fun toggleRecording() {
+        if (recorder != null) {
+            stopRecording()
+            return
+        }
+        if (!cameraWanted) {
+            Toast.makeText(this, "先にカメラを開始してください", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!playbackPlaying) {
+            Toast.makeText(this, "録画開始前に再生を再開してください", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (audioCheck.isChecked && !hasAudioPermission()) {
+            pendingAudioPermission = true
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_AUDIO_PERMISSION)
+            return
+        }
+        beginRecording()
+    }
+
+    private fun beginRecording() {
+        val mode = when (recordModeSpinner.selectedItemPosition) {
+            1 -> RecordingMode.ORIGINAL
+            2 -> RecordingMode.BOTH
+            else -> RecordingMode.ENHANCED
+        }
+        recorderStartTimestampMs = SystemClock.elapsedRealtime()
+        lastRecordedTimestamp = -1L
+        recorder = DelayedMp4Recorder(
+            this,
+            mode,
+            targetFps,
+            audioCheck.isChecked && hasAudioPermission()
+        ) { message ->
+            runOnUiThread {
+                processingText.text = message
+                if (message.startsWith("録画を保存") || message.startsWith("録画開始失敗") ||
+                    message.startsWith("録画の確定に失敗")
+                ) {
+                    recorder = null
+                    recordButton.text = "録画開始"
+                }
+            }
+        }
+        recordButton.text = "録画停止"
+        Toast.makeText(this, "遅延映像が追いついたら録画が始まります", Toast.LENGTH_LONG).show()
+    }
+
+    private fun stopRecording() {
+        val active = recorder ?: return
+        recorder = null
+        recordButtonSafeText("録画開始")
+        active.stop()
+    }
+
+    private fun recordButtonSafeText(value: String) {
+        if (::recordButton.isInitialized) recordButton.text = value
     }
 
     private fun stopCapture(clearBuffer: Boolean) {
@@ -644,17 +1006,21 @@ class MainActivity : android.app.Activity() {
         }
         imageReader = null
         torchEnabled = false
-        if (::torchButton.isInitialized) {
-            torchButton.text = if (flashAvailable) "LED OFF" else "LED非対応"
-        }
-        lastSubmittedTimestamp = -1L
-        lastDisplayedTimestamp = -1L
-        if (clearBuffer) frameBuffer.clear()
-        if (::previewImage.isInitialized) {
+        updateTorchButton()
+        if (clearBuffer) {
+            frameBuffer.clear()
+            playbackCursorMs = null
+            lastDisplayedTimestamp = -1L
+            lastDisplayedBytes = null
             previewImage.setImageDrawable(null)
+            lastBitmap?.recycle()
+            lastBitmap = null
         }
-        lastBitmap?.recycle()
-        lastBitmap = null
+    }
+
+    private fun formatClock(milliseconds: Long): String {
+        val seconds = milliseconds.coerceAtLeast(0L) / 1_000L
+        return String.format(java.util.Locale.US, "%02d:%02d", seconds / 60, seconds % 60)
     }
 
     private fun dp(value: Int): Int =
@@ -662,6 +1028,10 @@ class MainActivity : android.app.Activity() {
 
     companion object {
         private const val REQUEST_CAMERA_PERMISSION = 410
-        private const val JPEG_QUALITY = 62
+        private const val REQUEST_AUDIO_PERMISSION = 411
+        private const val JPEG_QUALITY = 52
+        private const val DEFAULT_AI_STRENGTH = 75
+        private const val MINIMUM_LIVE_DELAY_MS = 5_000L
+        private const val MAX_MANUAL_EXPOSURE_NS = 100_000_000L
     }
 }
