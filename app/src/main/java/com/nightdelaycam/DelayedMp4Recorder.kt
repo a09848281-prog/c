@@ -560,10 +560,15 @@ internal class DelayedMp4Recorder(
 
     private fun fail(message: String) {
         failed = true
-        onStatus(message)
         if (!finishing) {
             finishing = true
-            handler.post { releaseEverything(deleteOutput = true); worker.quitSafely() }
+            handler.post {
+                releaseEverything(deleteOutput = true)
+                onStatus(message)
+                worker.quitSafely()
+            }
+        } else {
+            onStatus(message)
         }
     }
 
