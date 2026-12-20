@@ -802,7 +802,8 @@ class MainActivity : android.app.Activity() {
                                 )
                                 val liftedNv21 = frameBytes.copyOf()
                                 try {
-                                    NightImageFilters.spatialDenoiseNv21(liftedNv21, width, height)\n                                    NightImageFilters.brightenNv21(liftedNv21, width, height)
+                                    NightImageFilters.spatialDenoiseNv21(liftedNv21, width, height)
+                                    NightImageFilters.brightenNv21(liftedNv21, width, height)
                                     val brightJpeg = nv21ToJpeg(
                                         liftedNv21, width, height, ENHANCED_JPEG_QUALITY
                                     )
