@@ -59,7 +59,7 @@ internal class NightProcessingEngine(
                     denoiserAttempted = true
                     denoiser = try {
                         NafNetDenoiser(appContext).also {
-                            onStatus("AIノイズ除去モデル NAFNet GPU 準備完了")
+                            onStatus("AIノイズ除去モデル NAFNet CPU 準備完了")
                         }
                     } catch (error: Throwable) {
                         onStatus("NAFNet CPUモデルを利用できないため時間方向ノイズ低減を使用: " +
