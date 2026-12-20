@@ -956,26 +956,42 @@ class MainActivity : android.app.Activity() {
         val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val id = selectedCameraId ?: return
         val chars = manager.getCameraCharacteristics(id)
-        request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
         if (manualExposure && manualExposureSupported) {
+            request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
             val iso = sensitivityRange?.let { manualIso.coerceIn(it.lower, it.upper) } ?: manualIso
-            val exposure = exposureRange?.let { manualExposureNs.coerceIn(it.lower, it.upper) }
-                ?: manualExposureNs
+            val exposureLimit = min(MAX_MANUAL_EXPOSURE_NS, maxFrameDurationNs)
+            val exposure = exposureRange?.let {
+                it.let { range -> manualExposureNs.coerceIn(range.lower, min(range.upper, exposureLimit)) }
+            } ?: manualExposureNs.coerceAtMost(exposureLimit)
+            val frameDuration = max(exposure, 1_000_000_000L / targetFps.coerceAtLeast(1))
+                .coerceAtMost(maxFrameDurationNs)
             request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
             request.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
             request.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure)
-            request.set(
-                CaptureRequest.SENSOR_FRAME_DURATION,
-                max(exposure, 1_000_000_000L / targetFps.coerceAtLeast(1))
-            )
+            request.set(CaptureRequest.SENSOR_FRAME_DURATION, frameDuration)
         } else {
             request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            request.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, aeCompensation)
             val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
                 ?.toList().orEmpty()
             chooseFpsRange(ranges)?.let {
                 request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
             }
+            if (nightSceneSupported) {
+                request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_USE_SCENE_MODE)
+                request.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_NIGHT)
+            } else {
+                request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+            }
         }
+        if (awbModes.any { it.second == selectedAwbMode }) {
+            request.set(CaptureRequest.CONTROL_AWB_MODE, selectedAwbMode)
+        }
+        request.set(
+            CaptureRequest.NOISE_REDUCTION_MODE,
+            if (highQualityNoiseReduction) CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+            else CaptureRequest.NOISE_REDUCTION_MODE_FAST
+        )
         request.set(
             CaptureRequest.FLASH_MODE,
             if (torchEnabled && flashAvailable) CaptureRequest.FLASH_MODE_TORCH
@@ -997,6 +1013,7 @@ class MainActivity : android.app.Activity() {
         manualButton.text = if (manualExposure) "露出: MANUAL" else "露出: AUTO"
         isoSeek.isEnabled = manualExposure && manualExposureSupported
         exposureSeek.isEnabled = manualExposure && manualExposureSupported
+        updateEvLabel()
         if (manualExposureSupported) {
             val iso = sensitivityRange!!
             val exp = exposureRange!!
@@ -1004,7 +1021,7 @@ class MainActivity : android.app.Activity() {
             manualExposureNs = manualExposureNs.coerceIn(exp.lower, exp.upper)
             isoSeek.progress = (((manualIso - iso.lower).toDouble() /
                 max(1, iso.upper - iso.lower)) * isoSeek.max).toInt()
-            val maxExp = max(exp.lower, min(exp.upper, MAX_MANUAL_EXPOSURE_NS))
+            val maxExp = max(exp.lower, min(exp.upper, min(MAX_MANUAL_EXPOSURE_NS, maxFrameDurationNs)))
             manualExposureNs = manualExposureNs.coerceIn(exp.lower, maxExp)
             exposureSeek.progress = if (maxExp == exp.lower) 0 else
                 (((manualExposureNs - exp.lower).toDouble() /
@@ -1017,6 +1034,14 @@ class MainActivity : android.app.Activity() {
         exposureText.text = "ISO " + manualIso + "  •  シャッター " +
             String.format(java.util.Locale.US, "%.1f", manualExposureNs / 1_000_000.0) + "ms" +
             if (manualExposure) "  •  MANUAL" else "  •  AUTO"
+    }
+
+    private fun updateEvLabel() {
+        if (!::evText.isInitialized || !::evSeek.isInitialized) return
+        val value = aeCompensation * aeCompensationStep
+        evText.text = "自動露出 EV補正  " +
+            String.format(java.util.Locale.US, "%+.1f", value)
+        evSeek.isEnabled = aeCompensationRange != null && !manualExposure
     }
 
     private fun updateTorchButton() {
@@ -1215,9 +1240,11 @@ class MainActivity : android.app.Activity() {
     companion object {
         private const val REQUEST_CAMERA_PERMISSION = 410
         private const val REQUEST_AUDIO_PERMISSION = 411
-        private const val JPEG_QUALITY = 52
-        private const val DEFAULT_AI_STRENGTH = 75
-        private const val MAX_MANUAL_EXPOSURE_NS = 100_000_000L
+        private const val JPEG_QUALITY = 76
+        private const val ORIGINAL_JPEG_QUALITY = 64
+        private const val ENHANCED_JPEG_QUALITY = 76
+        private const val DEFAULT_AI_STRENGTH = 100
+        private const val MAX_MANUAL_EXPOSURE_NS = 250_000_000L
         private const val MAX_PENDING_CONVERSIONS = 3
     }
 }
