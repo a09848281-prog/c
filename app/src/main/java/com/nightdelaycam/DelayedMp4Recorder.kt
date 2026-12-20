@@ -50,6 +50,7 @@ internal class DelayedMp4Recorder(
     private val recordingStartTimestampMs = SystemClock.elapsedRealtime()
     private val audioActive = AtomicBoolean(false)
     private val queuedAudioChunks = AtomicInteger(0)
+    private val queuedVideoFrames = AtomicInteger(0)
 
     private var videoCodec: MediaCodec? = null
     private var audioCodec: MediaCodec? = null
@@ -67,8 +68,8 @@ internal class DelayedMp4Recorder(
     private var frameNumber = 0L
     private var audioSampleFrames = 0L
     private var lastVideoPtsUs = -1L
-    private var failed = false
-    private var finishing = false
+    @Volatile private var failed = false
+    @Volatile private var finishing = false
     private val pendingSamples = ArrayDeque<EncodedSample>()
     private var audioEnabled = includeAudio
 
@@ -85,19 +86,30 @@ internal class DelayedMp4Recorder(
 
     fun enqueueFrame(originalJpeg: ByteArray, enhancedJpeg: ByteArray?, captureTimestampMs: Long) {
         if (finishing || failed || captureTimestampMs < recordingStartTimestampMs) return
+        // A slow codec must never create an unbounded queue of copied camera frames.
+        if (queuedVideoFrames.incrementAndGet() > MAX_QUEUED_VIDEO_FRAMES) {
+            queuedVideoFrames.decrementAndGet()
+            return
+        }
         val originalCopy = originalJpeg.copyOf()
         val enhancedCopy = enhancedJpeg?.copyOf()
-        handler.post {
-            if (!finishing && !failed) {
-                try {
+        val posted = handler.post {
+            try {
+                if (!finishing && !failed) {
                     encodeVideoFrame(originalCopy, enhancedCopy, captureTimestampMs)
-                } catch (error: Exception) {
-                    fail("動画エンコードに失敗: " + error.javaClass.simpleName)
-                } finally {
-                    originalCopy.fill(0)
-                    enhancedCopy?.fill(0)
                 }
+            } catch (error: Exception) {
+                fail("動画エンコードに失敗: " + error.javaClass.simpleName)
+            } finally {
+                originalCopy.fill(0)
+                enhancedCopy?.fill(0)
+                queuedVideoFrames.decrementAndGet()
             }
+        }
+        if (!posted) {
+            originalCopy.fill(0)
+            enhancedCopy?.fill(0)
+            queuedVideoFrames.decrementAndGet()
         }
     }
 
@@ -566,5 +578,6 @@ internal class DelayedMp4Recorder(
         private const val INPUT_TIMEOUT_US = 10_000L
         private const val MAX_PENDING_SAMPLES = 100
         private const val MAX_QUEUED_AUDIO_CHUNKS = 5
+        private const val MAX_QUEUED_VIDEO_FRAMES = 3
     }
 }
