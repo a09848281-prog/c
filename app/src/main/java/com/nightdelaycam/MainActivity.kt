@@ -136,8 +136,8 @@ class MainActivity : android.app.Activity() {
                 }
                 val frame = frameBuffer.frameAtOrBefore(cursor)
                 if (frame != null) {
-                    // Never alternate between AI-enhanced and raw frames. When AI is enabled,
-                    // hold the last processed image until the next enhanced frame is ready.
+                    // Prefer the enhanced frame when ready, but use this captured frame
+                    // immediately as a fallback so slow AI inference never freezes motion.
                     val bytes = frame.enhancedJpeg ?: frame.originalJpeg
                     if (
                         (frame.timestampMs != lastDisplayedTimestamp || bytes !== lastDisplayedBytes)
