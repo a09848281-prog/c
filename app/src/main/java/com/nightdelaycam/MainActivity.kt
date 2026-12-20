@@ -84,6 +84,7 @@ class MainActivity : android.app.Activity() {
     private var lastRecordedTimestamp = -1L
     private var recorderStartTimestampMs = 0L
     private var recorder: DelayedMp4Recorder? = null
+    private var recordingFinalizing = false
     private var pendingAudioPermission = false
 
     private var nightProcessor: NightProcessingEngine? = null
@@ -949,6 +950,10 @@ class MainActivity : android.app.Activity() {
     }
 
     private fun toggleRecording() {
+        if (recordingFinalizing) {
+            Toast.makeText(this, "前の録画を保存中です", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (recorder != null) {
             stopRecording()
             return
@@ -970,6 +975,7 @@ class MainActivity : android.app.Activity() {
     }
 
     private fun beginRecording() {
+        if (recordingFinalizing || recorder != null) return
         val mode = when (recordModeSpinner.selectedItemPosition) {
             1 -> RecordingMode.ORIGINAL
             2 -> RecordingMode.BOTH
@@ -987,7 +993,9 @@ class MainActivity : android.app.Activity() {
                 processingText.text = message
                 if (message.startsWith("録画を保存") || message.contains("失敗")) {
                     recorder = null
+                    recordingFinalizing = false
                     recordButton.text = "録画開始"
+                    recordButton.isEnabled = true
                 }
             }
         }
@@ -998,7 +1006,11 @@ class MainActivity : android.app.Activity() {
     private fun stopRecording() {
         val active = recorder ?: return
         recorder = null
-        recordButtonSafeText("録画開始")
+        recordingFinalizing = true
+        if (::recordButton.isInitialized) {
+            recordButton.text = "保存中..."
+            recordButton.isEnabled = false
+        }
         active.stop()
     }
 
