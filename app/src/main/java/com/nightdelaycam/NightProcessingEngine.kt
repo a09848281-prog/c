@@ -11,11 +11,14 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import org.tensorflow.lite.Interpreter
 import org.tensorflow.lite.DataType
+import org.tensorflow.lite.gpu.GpuDelegate
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.ln
+import kotlin.math.pow
 
 /**
  * Offline enhancement pipeline:
@@ -35,7 +38,8 @@ internal class NightProcessingEngine(
     private val handler = Handler(thread.looper)
     private val busy = AtomicBoolean(false)
     private var frameCounter = 0
-    @Volatile private var everyNFrames = 4
+    @Volatile private var everyNFrames = 3
+    private var denoiser: NafNetDenoiser? = null
     private var enhancer: ZeroDceEnhancer? = null
     @Volatile private var closed = false
 
@@ -48,53 +52,75 @@ internal class NightProcessingEngine(
         val posted = handler.post {
             val started = SystemClock.elapsedRealtime()
             try {
-                val latest = buffer.recentOriginals(timestampMs, 12)
-                if (latest.isEmpty()) return@post
-                val count = TemporalStacker.chooseFrameCount(latest.last().originalJpeg)
-                val selected = latest.takeLast(min(count, latest.size)).map { it.originalJpeg }
-                val denoised = TemporalStacker.stack(selected) ?: return@post
-                val enhanced = try {
-                    if (strength > 0) {
-                        val model = enhancer ?: ZeroDceEnhancer(appContext).also { enhancer = it }
-                        model.enhance(denoised, strength.coerceIn(0, 100))
-                    } else {
-                        NightImageFilters.gentleTone(denoised)
+                if (denoiser == null) {
+                    denoiser = try {
+                        NafNetDenoiser(appContext).also {
+                            onStatus("AIノイズ除去モデル NAFNet GPU 準備完了")
+                        }
+                    } catch (error: Exception) {
+                        onStatus("NAFNet GPUを利用できないため時間方向ノイズ低減を使用: " +
+                            error.javaClass.simpleName)
+                        null
                     }
+                }
+                if (enhancer == null) {
+                    enhancer = ZeroDceEnhancer(appContext)
+                    onStatus("Zero-DCE AI実行: " + enhancer!!.backendLabel)
+                }
+
+                val recent = buffer.recentOriginals(timestampMs, 8)
+                if (recent.isEmpty()) return@post
+                val count = TemporalStacker.chooseFrameCount(recent.last().originalJpeg)
+                val selected = recent.takeLast(min(count, recent.size)).map { it.originalJpeg }
+                val fused = TemporalStacker.stack(selected) ?: return@post
+
+                val denoised = try {
+                    denoiser?.denoise(fused) ?: fused.copy(Bitmap.Config.ARGB_8888, false)
                 } catch (error: Exception) {
-                    onStatus("AIモデル推論を一時停止: " + error.javaClass.simpleName)
-                    NightImageFilters.gentleTone(denoised)
+                    onStatus("NAFNet処理をスキップ: " + error.javaClass.simpleName)
+                    fused.copy(Bitmap.Config.ARGB_8888, false)
+                } finally {
+                    fused.recycle()
+                }
+
+                val neuralEnhanced = try {
+                    enhancer!!.enhance(denoised, strength.coerceIn(0, 100))
                 } finally {
                     denoised.recycle()
                 }
 
-                val encoded = try {
-                    val output = java.io.ByteArrayOutputStream()
-                    enhanced.compress(Bitmap.CompressFormat.JPEG, 84, output)
-                    output.toByteArray()
+                val finalImage = try {
+                    NightImageFilters.strongTone(neuralEnhanced)
                 } finally {
-                    enhanced.recycle()
+                    neuralEnhanced.recycle()
                 }
-                buffer.setEnhanced(
-                    timestampMs,
-                    encoded,
-                    nowMs = SystemClock.elapsedRealtime()
-                )
 
+                val encoded = try {
+                    val stream = java.io.ByteArrayOutputStream()
+                    finalImage.compress(Bitmap.CompressFormat.JPEG, 88, stream)
+                    stream.toByteArray()
+                } finally {
+                    finalImage.recycle()
+                }
+
+                buffer.setEnhanced(timestampMs, encoded, nowMs = SystemClock.elapsedRealtime())
                 val elapsed = SystemClock.elapsedRealtime() - started
                 everyNFrames = when {
-                    elapsed > 650L -> 12
-                    elapsed > 350L -> 8
-                    elapsed > 180L -> 6
-                    else -> 4
+                    elapsed > 900L -> 12
+                    elapsed > 600L -> 9
+                    elapsed > 350L -> 6
+                    elapsed > 180L -> 4
+                    else -> 3
                 }
-                onStatus("暗所処理: " + count + "枚合成 / AI " +
-                    strength.coerceIn(0, 100) + "% / " + elapsed + "ms")
-            } catch (error: OutOfMemoryError) {
+                val noiseStage = if (denoiser != null) "NAFNet GPU" else "Temporal/ISP"
+                onStatus("暗所AI: " + noiseStage + " + Zero-DCE " +
+                    strength.coerceIn(0, 100) + "% / " + elapsed + "ms / " + count + "枚融合")
+            } catch (_: OutOfMemoryError) {
                 everyNFrames = 16
-                onStatus("メモリ負荷を検出。AI処理頻度を低下しました")
+                onStatus("AIメモリ負荷を検出。AI処理頻度を低下しました")
             } catch (error: Exception) {
                 everyNFrames = 12
-                onStatus("暗所処理エラー: " + error.javaClass.simpleName)
+                onStatus("暗所AIエラー: " + error.javaClass.simpleName)
             } finally {
                 busy.set(false)
             }
@@ -105,13 +131,141 @@ internal class NightProcessingEngine(
     fun close() {
         closed = true
         handler.post {
-            try {
-                enhancer?.close()
-            } catch (_: Exception) {
-            }
+            try { denoiser?.close() } catch (_: Exception) { }
+            try { enhancer?.close() } catch (_: Exception) { }
+            denoiser = null
             enhancer = null
             thread.quitSafely()
         }
+    }
+}
+
+/**
+ * NAFNet-SIDD-width32 real-image denoiser.
+ * The published model expects NCHW [1,3,256,256] RGB values in [0,1].
+ * Its FP16 graph is intended for GPU execution; CPU fallback is deliberately
+ * omitted because reference CPU execution is prohibitively slow.
+ */
+internal class NafNetDenoiser(context: Context) : AutoCloseable {
+    private val gpuDelegate: GpuDelegate
+    private val interpreter: Interpreter
+    private val input = ByteBuffer.allocateDirect(TENSOR_BYTES).order(ByteOrder.nativeOrder())
+    private val output = ByteBuffer.allocateDirect(TENSOR_BYTES).order(ByteOrder.nativeOrder())
+
+    init {
+        val bytes = context.assets.open(MODEL_NAME).use { it.readBytes() }
+        val model = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
+        model.put(bytes)
+        model.rewind()
+
+        val delegate = GpuDelegate()
+        val created = try {
+            Interpreter(model, Interpreter.Options().addDelegate(delegate).setNumThreads(2))
+        } catch (error: Throwable) {
+            delegate.close()
+            throw error
+        }
+        interpreter = created
+        gpuDelegate = delegate
+
+        require(interpreter.getInputTensor(0).shape().contentEquals(intArrayOf(1, 3, SIZE, SIZE))) {
+            "NAFNet input tensor must be [1,3,256,256]"
+        }
+        require(interpreter.getOutputTensor(0).shape().contentEquals(intArrayOf(1, 3, SIZE, SIZE))) {
+            "NAFNet output tensor must be [1,3,256,256]"
+        }
+
+        // Compile the GPU graph on the AI worker, never on the UI thread.
+        input.clear()
+        repeat(INPUT_FLOATS) { input.putFloat(0f) }
+        input.rewind()
+        output.clear()
+        interpreter.run(input, output)
+    }
+
+    fun denoise(source: Bitmap): Bitmap {
+        val scaled = Bitmap.createScaledBitmap(source, SIZE, CONTENT_HEIGHT, true)
+        val contentPixels = IntArray(SIZE * CONTENT_HEIGHT)
+        scaled.getPixels(contentPixels, 0, SIZE, 0, 0, SIZE, CONTENT_HEIGHT)
+        scaled.recycle()
+
+        // Edge-replicated padding preserves the camera's 16:9 aspect ratio.
+        val padded = IntArray(SIZE * SIZE)
+        for (y in 0 until SIZE) {
+            val sourceY = when {
+                y < PAD_TOP -> 0
+                y >= PAD_TOP + CONTENT_HEIGHT -> CONTENT_HEIGHT - 1
+                else -> y - PAD_TOP
+            }
+            System.arraycopy(contentPixels, sourceY * SIZE, padded, y * SIZE, SIZE)
+        }
+
+        input.clear()
+        for (channel in 0..2) {
+            for (color in padded) {
+                val value = when (channel) {
+                    0 -> Color.red(color)
+                    1 -> Color.green(color)
+                    else -> Color.blue(color)
+                }
+                input.putFloat(value / 255f)
+            }
+        }
+        input.rewind()
+        output.clear()
+        interpreter.run(input, output)
+        output.rewind()
+
+        val denoisedPixels = IntArray(SIZE * CONTENT_HEIGHT)
+        for (y in 0 until CONTENT_HEIGHT) {
+            val modelY = y + PAD_TOP
+            for (x in 0 until SIZE) {
+                val outIndex = modelY * SIZE + x
+                val r = (output.getFloat(outIndex * 4) * 255f).toInt().coerceIn(0, 255)
+                val g = (output.getFloat((SIZE * SIZE + outIndex) * 4) * 255f).toInt().coerceIn(0, 255)
+                val b = (output.getFloat((2 * SIZE * SIZE + outIndex) * 4) * 255f).toInt().coerceIn(0, 255)
+                denoisedPixels[y * SIZE + x] = Color.rgb(r, g, b)
+            }
+        }
+
+        val small = Bitmap.createBitmap(
+            denoisedPixels, SIZE, CONTENT_HEIGHT, Bitmap.Config.ARGB_8888
+        )
+        val full = Bitmap.createScaledBitmap(small, source.width, source.height, true)
+        small.recycle()
+
+        val original = IntArray(source.width * source.height)
+        val clean = IntArray(original.size)
+        source.getPixels(original, 0, source.width, 0, 0, source.width, source.height)
+        full.getPixels(clean, 0, source.width, 0, 0, source.width, source.height)
+        full.recycle()
+
+        // Blend back a little original texture to avoid a waxy/plastic appearance.
+        val mixed = IntArray(original.size)
+        for (i in original.indices) {
+            val a = original[i]
+            val b = clean[i]
+            mixed[i] = Color.rgb(
+                (Color.red(b) * 0.84f + Color.red(a) * 0.16f).toInt().coerceIn(0, 255),
+                (Color.green(b) * 0.84f + Color.green(a) * 0.16f).toInt().coerceIn(0, 255),
+                (Color.blue(b) * 0.84f + Color.blue(a) * 0.16f).toInt().coerceIn(0, 255)
+            )
+        }
+        return Bitmap.createBitmap(mixed, source.width, source.height, Bitmap.Config.ARGB_8888)
+    }
+
+    override fun close() {
+        interpreter.close()
+        gpuDelegate.close()
+    }
+
+    companion object {
+        private const val MODEL_NAME = "nafnet_sidd_width32_fp16.tflite"
+        private const val SIZE = 256
+        private const val CONTENT_HEIGHT = 144
+        private const val PAD_TOP = (SIZE - CONTENT_HEIGHT) / 2
+        private const val INPUT_FLOATS = 3 * SIZE * SIZE
+        private const val TENSOR_BYTES = INPUT_FLOATS * 4
     }
 }
 
