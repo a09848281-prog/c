@@ -229,7 +229,7 @@ class MainActivity : android.app.Activity() {
             View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
 
         val scroll = ScrollView(this).apply {
-            fillViewport = true
+            setFillViewport(true)
             setBackgroundColor(Color.rgb(244, 246, 249))
         }
         val root = LinearLayout(this).apply {
