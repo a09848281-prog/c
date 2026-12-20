@@ -992,6 +992,8 @@ class MainActivity : android.app.Activity() {
         }
         recorderStartTimestampMs = SystemClock.elapsedRealtime()
         lastRecordedTimestamp = -1L
+        recordModeSpinner.isEnabled = false
+        audioCheck.isEnabled = false
         recorder = DelayedMp4Recorder(
             this,
             mode,
@@ -1005,6 +1007,8 @@ class MainActivity : android.app.Activity() {
                     recordingFinalizing = false
                     recordButton.text = "録画開始"
                     recordButton.isEnabled = true
+                    recordModeSpinner.isEnabled = true
+                    audioCheck.isEnabled = true
                 }
             }
         }
