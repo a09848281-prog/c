@@ -122,7 +122,12 @@ class MainActivity : android.app.Activity() {
                     val current = playbackCursorMs ?: liveTarget
                     playbackCursorMs = min(liveTarget, current + delta)
                 }
-                val cursor = playbackCursorMs ?: liveTarget
+                val oldestAvailable = frameBuffer.oldestTimestampMs()
+                var cursor = playbackCursorMs ?: liveTarget
+                if (oldestAvailable != null && cursor < oldestAvailable) {
+                    cursor = oldestAvailable
+                    playbackCursorMs = oldestAvailable
+                }
                 val frame = frameBuffer.frameAtOrBefore(cursor)
                 if (frame != null) {
                     val useEnhanced = aiStrength > 0
@@ -333,7 +338,13 @@ class MainActivity : android.app.Activity() {
         playbackRow.addView(actionButton("−5秒") { skipPlayback(-5_000L) },
             LinearLayout.LayoutParams(0, dp(46), 1f))
         playButton = actionButton("一時停止") {
-            playbackPlaying = !playbackPlaying
+            if (playbackPlaying) {
+                playbackCursorMs = playbackCursorMs ?:
+                    (SystemClock.elapsedRealtime() - delaySeconds * 1_000L)
+                playbackPlaying = false
+            } else {
+                playbackPlaying = true
+            }
             updatePlayButton()
         }
         playbackRow.addView(playButton, LinearLayout.LayoutParams(0, dp(46), 1f))
@@ -425,7 +436,7 @@ class MainActivity : android.app.Activity() {
             isEnabled = false
             setOnSeekBarChangeListener(simpleSeekListener { progress ->
                 val range = exposureRange ?: return@simpleSeekListener
-                val upper = min(range.upper, MAX_MANUAL_EXPOSURE_NS)
+                val upper = max(range.lower, min(range.upper, MAX_MANUAL_EXPOSURE_NS))
                 manualExposureNs = range.lower + ((upper - range.lower) * progress / max)
                 updateExposureLabel()
                 updateRepeatingRequest()
@@ -769,10 +780,17 @@ class MainActivity : android.app.Activity() {
     private fun chooseOutputSize(sizes: List<Size>): Size {
         val usable = sizes.filter { it.width % 2 == 0 && it.height % 2 == 0 }
         val pool = if (usable.isNotEmpty()) usable else sizes
-        return pool.minWithOrNull(
-            compareBy<Size> { abs(it.width.toDouble() / it.height - 16.0 / 9.0) }
-                .thenBy { abs(it.width - 1280) + abs(it.height - 720) }
-        ) ?: Size(1280, 720)
+        val closeTo16By9 = pool.filter {
+            abs(it.width.toDouble() / it.height - 16.0 / 9.0) <= 0.08
+        }
+        val aspectPool = if (closeTo16By9.isNotEmpty()) closeTo16By9 else pool
+        val targetPixels = 1280L * 720L
+        val atOrBelow720p = aspectPool.filter { it.width.toLong() * it.height <= targetPixels }
+        return if (atOrBelow720p.isNotEmpty()) {
+            atOrBelow720p.maxByOrNull { it.width.toLong() * it.height }
+        } else {
+            aspectPool.minByOrNull { it.width.toLong() * it.height }
+        } ?: Size(1280, 720)
     }
 
     private fun updateRepeatingRequest() {
@@ -838,9 +856,11 @@ class MainActivity : android.app.Activity() {
             manualExposureNs = manualExposureNs.coerceIn(exp.lower, exp.upper)
             isoSeek.progress = (((manualIso - iso.lower).toDouble() /
                 max(1, iso.upper - iso.lower)) * isoSeek.max).toInt()
-            val maxExp = min(exp.upper, MAX_MANUAL_EXPOSURE_NS)
-            exposureSeek.progress = (((manualExposureNs - exp.lower).toDouble() /
-                max(1L, maxExp - exp.lower)) * exposureSeek.max).toInt()
+            val maxExp = max(exp.lower, min(exp.upper, MAX_MANUAL_EXPOSURE_NS))
+            manualExposureNs = manualExposureNs.coerceIn(exp.lower, maxExp)
+            exposureSeek.progress = if (maxExp == exp.lower) 0 else
+                (((manualExposureNs - exp.lower).toDouble() /
+                    (maxExp - exp.lower)) * exposureSeek.max).toInt()
         }
         updateExposureLabel()
     }
@@ -959,9 +979,7 @@ class MainActivity : android.app.Activity() {
         ) { message ->
             runOnUiThread {
                 processingText.text = message
-                if (message.startsWith("録画を保存") || message.startsWith("録画開始失敗") ||
-                    message.startsWith("録画の確定に失敗")
-                ) {
+                if (message.startsWith("録画を保存") || message.contains("失敗")) {
                     recorder = null
                     recordButton.text = "録画開始"
                 }
