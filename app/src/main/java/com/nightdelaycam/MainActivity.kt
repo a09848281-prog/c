@@ -219,6 +219,7 @@ class MainActivity : android.app.Activity() {
         activityResumed = true
         mainHandler.removeCallbacks(playbackTicker)
         mainHandler.post(playbackTicker)
+        if (cameraWanted && playbackPlaying) playbackCursorMs = null
         if (cameraWanted && hasCameraPermission()) openCamera()
     }
 
