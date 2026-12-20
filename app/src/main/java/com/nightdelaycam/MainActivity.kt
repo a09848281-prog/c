@@ -475,7 +475,10 @@ class MainActivity : android.app.Activity() {
             isEnabled = false
             setOnSeekBarChangeListener(simpleSeekListener { progress ->
                 val range = exposureRange ?: return@simpleSeekListener
-                val upper = max(range.lower, min(range.upper, MAX_MANUAL_EXPOSURE_NS))
+                val upper = max(
+                    range.lower,
+                    min(range.upper, min(MAX_MANUAL_EXPOSURE_NS, maxFrameDurationNs))
+                )
                 manualExposureNs = range.lower + ((upper - range.lower) * progress / max)
                 updateExposureLabel()
                 updateRepeatingRequest()
@@ -992,7 +995,7 @@ class MainActivity : android.app.Activity() {
             chooseFpsRange(ranges)?.let {
                 request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
             }
-            if (nightSceneSupported) {
+            if (nightSceneSupported && targetFps <= 10) {
                 request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_USE_SCENE_MODE)
                 request.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_NIGHT)
             } else {
@@ -1004,7 +1007,8 @@ class MainActivity : android.app.Activity() {
         }
         request.set(
             CaptureRequest.NOISE_REDUCTION_MODE,
-            if (highQualityNoiseReduction) CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+            if (highQualityNoiseReduction && targetFps <= 15)
+                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
             else CaptureRequest.NOISE_REDUCTION_MODE_FAST
         )
         request.set(
