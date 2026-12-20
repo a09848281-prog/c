@@ -38,6 +38,7 @@ import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -50,6 +51,9 @@ class MainActivity : android.app.Activity() {
     private var cameraHandler: Handler? = null
     private var decoderThread: HandlerThread? = null
     private var decoderHandler: Handler? = null
+    private var frameThread: HandlerThread? = null
+    private var frameHandler: Handler? = null
+    private val queuedConversionFrames = AtomicInteger(0)
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
@@ -239,6 +243,7 @@ class MainActivity : android.app.Activity() {
         nightProcessor?.close()
         nightProcessor = null
         decoderThread?.quitSafely()
+        frameThread?.quitSafely()
         cameraThread?.quitSafely()
         super.onDestroy()
     }
@@ -558,6 +563,10 @@ class MainActivity : android.app.Activity() {
             decoderThread = HandlerThread("NightDelayDecoder").also { it.start() }
             decoderHandler = Handler(decoderThread!!.looper)
         }
+        if (frameThread == null) {
+            frameThread = HandlerThread("NightDelayFrameConvert").also { it.start() }
+            frameHandler = Handler(frameThread!!.looper)
+        }
     }
 
     private fun hasCameraPermission(): Boolean =
@@ -656,28 +665,61 @@ class MainActivity : android.app.Activity() {
                     } catch (_: IllegalStateException) {
                         null
                     } ?: return@setOnImageAvailableListener
-                    try {
-                        val captureTimestampMs = if (cameraTimestampRealtime && image.timestamp > 0L) {
-                            image.timestamp / 1_000_000L
-                        } else {
-                            SystemClock.elapsedRealtime()
-                        }
-                        val jpeg = imageToJpeg(image)
-                        if (jpeg != null && cameraWanted) {
-                            val accepted = frameBuffer.add(
-                                DelayFrameBuffer.Frame(captureTimestampMs, jpeg),
-                                nowMs = SystemClock.elapsedRealtime()
-                            )
-                            if (accepted) {
-                                nightProcessor?.onCapturedFrame(captureTimestampMs, aiStrength)
-                            }
-                        }
+
+                    val width = image.width
+                    val height = image.height
+                    val captureTimestampMs = if (cameraTimestampRealtime && image.timestamp > 0L) {
+                        image.timestamp / 1_000_000L
+                    } else {
+                        SystemClock.elapsedRealtime()
+                    }
+                    val nv21 = try {
+                        imageToNv21(image)
                     } catch (_: OutOfMemoryError) {
                         runOnUiThread { statusText.text = "メモリ不足。解像度/FPSを下げてください。" }
+                        null
                     } catch (_: Exception) {
-                        // A dropped image does not terminate the camera callback.
+                        null
                     } finally {
                         image.close()
+                    } ?: return@setOnImageAvailableListener
+
+                    // Copy YUV planes quickly, then move the expensive JPEG compression off
+                    // the Camera2 callback thread. Bound pending copies to prevent OOM.
+                    if (!cameraWanted || queuedConversionFrames.incrementAndGet() > MAX_PENDING_CONVERSIONS) {
+                        queuedConversionFrames.decrementAndGet()
+                        nv21.fill(0)
+                        return@setOnImageAvailableListener
+                    }
+                    val frameBytes = nv21
+                    val posted = frameHandler?.post {
+                        try {
+                            if (cameraWanted) {
+                                val jpeg = nv21ToJpeg(frameBytes, width, height)
+                                if (jpeg != null) {
+                                    val accepted = frameBuffer.add(
+                                        DelayFrameBuffer.Frame(captureTimestampMs, jpeg),
+                                        nowMs = SystemClock.elapsedRealtime()
+                                    )
+                                    if (accepted) {
+                                        nightProcessor?.onCapturedFrame(captureTimestampMs, aiStrength)
+                                    }
+                                }
+                            }
+                        } catch (_: OutOfMemoryError) {
+                            runOnUiThread {
+                                statusText.text = "メモリ不足。解像度/FPSを下げてください。"
+                            }
+                        } catch (_: Exception) {
+                            // A dropped frame does not terminate the conversion loop.
+                        } finally {
+                            frameBytes.fill(0)
+                            queuedConversionFrames.decrementAndGet()
+                        }
+                    } ?: false
+                    if (!posted) {
+                        frameBytes.fill(0)
+                        queuedConversionFrames.decrementAndGet()
                     }
                 }, cameraHandler)
             }
@@ -897,7 +939,7 @@ class MainActivity : android.app.Activity() {
         }
     }
 
-    private fun imageToJpeg(image: Image): ByteArray? {
+    private fun imageToNv21(image: Image): ByteArray? {
         val width = image.width
         val height = image.height
         if (width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0) return null
@@ -934,6 +976,11 @@ class MainActivity : android.app.Activity() {
                 nv21[out++] = uBuffer.get(ui)
             }
         }
+        return nv21
+    }
+
+    private fun nv21ToJpeg(nv21: ByteArray, width: Int, height: Int): ByteArray? {
+        if (nv21.size < width * height * 3 / 2) return null
         val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
         return ByteArrayOutputStream().use { stream ->
             if (yuvImage.compressToJpeg(Rect(0, 0, width, height), JPEG_QUALITY, stream)) {
@@ -1081,5 +1128,6 @@ class MainActivity : android.app.Activity() {
         private const val JPEG_QUALITY = 52
         private const val DEFAULT_AI_STRENGTH = 75
         private const val MAX_MANUAL_EXPOSURE_NS = 100_000_000L
+        private const val MAX_PENDING_CONVERSIONS = 3
     }
 }
