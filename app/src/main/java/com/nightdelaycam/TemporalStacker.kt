@@ -7,20 +7,19 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Multi-frame denoising with low-resolution global registration and full-resolution fusion.
- * Alignment is estimated on thumbnails, but pixels are blended at the source camera resolution.
+ * Multi-frame denoising with aspect-preserving thumbnail registration and full-resolution fusion.
  */
 internal object TemporalStacker {
-    private const val ALIGN_WIDTH = 320
-    private const val ALIGN_HEIGHT = 180
+    private const val ALIGN_MAX_SIZE = 320
 
     fun chooseFrameCount(jpeg: ByteArray): Int {
         val sample = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return 4
         val scaled = Bitmap.createScaledBitmap(sample, 80, 45, true)
-        if (scaled !== sample) sample.recycle()
         val pixels = IntArray(80 * 45)
         scaled.getPixels(pixels, 0, 80, 0, 0, 80, 45)
-        scaled.recycle()
+        if (scaled !== sample) scaled.recycle()
+        sample.recycle()
+
         var total = 0L
         for (color in pixels) {
             total += (0.299 * android.graphics.Color.red(color) +
@@ -41,33 +40,54 @@ internal object TemporalStacker {
         if (jpegs.isEmpty()) return null
         val thumbnails = ArrayList<Bitmap>(jpegs.size)
         val sourceIndices = ArrayList<Int>(jpegs.size)
+        var alignWidth = 0
+        var alignHeight = 0
+
         try {
             for ((sourceIndex, bytes) in jpegs.withIndex()) {
                 val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: continue
-                val scaled = Bitmap.createScaledBitmap(decoded, ALIGN_WIDTH, ALIGN_HEIGHT, true)
-                if (scaled !== decoded) decoded.recycle()
-                thumbnails.add(scaled)
+                if (alignWidth == 0 || alignHeight == 0) {
+                    val scale = min(
+                        ALIGN_MAX_SIZE.toFloat() / decoded.width,
+                        ALIGN_MAX_SIZE.toFloat() / decoded.height
+                    )
+                    alignWidth = (decoded.width * scale).toInt().coerceAtLeast(1)
+                    alignHeight = (decoded.height * scale).toInt().coerceAtLeast(1)
+                }
+
+                val thumbnail = Bitmap.createScaledBitmap(decoded, alignWidth, alignHeight, true)
+                if (thumbnail !== decoded) decoded.recycle()
+                thumbnails.add(thumbnail)
                 sourceIndices.add(sourceIndex)
             }
+
             if (thumbnails.isEmpty()) return null
 
             val referenceThumb = thumbnails.last()
-            val referenceSmall = IntArray(ALIGN_WIDTH * ALIGN_HEIGHT)
-            referenceThumb.getPixels(referenceSmall, 0, ALIGN_WIDTH, 0, 0, ALIGN_WIDTH, ALIGN_HEIGHT)
+            val referenceSmall = IntArray(alignWidth * alignHeight)
+            referenceThumb.getPixels(
+                referenceSmall, 0, alignWidth, 0, 0, alignWidth, alignHeight
+            )
             val referenceGray = makeGray(referenceSmall)
             val shifts = ArrayList<Pair<Int, Int>>(max(0, thumbnails.size - 1))
-            for (i in 0 until thumbnails.size - 1) {
-                val pixels = IntArray(ALIGN_WIDTH * ALIGN_HEIGHT)
-                thumbnails[i].getPixels(pixels, 0, ALIGN_WIDTH, 0, 0, ALIGN_WIDTH, ALIGN_HEIGHT)
-                shifts.add(estimateShift(makeGray(pixels), referenceGray))
+
+            for (index in 0 until thumbnails.size - 1) {
+                val pixels = IntArray(alignWidth * alignHeight)
+                thumbnails[index].getPixels(
+                    pixels, 0, alignWidth, 0, 0, alignWidth, alignHeight
+                )
+                shifts.add(
+                    estimateShift(makeGray(pixels), referenceGray, alignWidth, alignHeight)
+                )
             }
 
-            // Decode the final frame at its original dimensions. This avoids the previous
-            // 320x180 bottleneck and keeps fine details for later AI enhancement and MP4.
+            // The thumbnails are only for alignment. The actual fusion uses the latest
+            // frame's original resolution, preserving detail for the AI and MP4 stages.
             val referenceBytes = jpegs[sourceIndices.last()]
             val referenceBitmap = BitmapFactory.decodeByteArray(
                 referenceBytes, 0, referenceBytes.size
             ) ?: return null
+
             try {
                 val width = referenceBitmap.width
                 val height = referenceBitmap.height
@@ -87,6 +107,7 @@ internal object TemporalStacker {
                             if (it !== decoded) decoded.recycle()
                         }
                     }
+
                     try {
                         val candidate = IntArray(width * height)
                         alignedBitmap.getPixels(candidate, 0, width, 0, 0, width, height)
@@ -98,18 +119,19 @@ internal object TemporalStacker {
                             if (sourceY !in 0 until height) continue
                             val targetRow = y * width
                             val sourceRow = sourceY * width
+
                             for (x in 0 until width) {
                                 val sourceX = x + dx
                                 if (sourceX !in 0 until width) continue
                                 val target = targetRow + x
                                 val source = sourceRow + sourceX
                                 val incoming = candidate[source]
-                                val current = reference[target]
-                                // Ignore independently moving pixels and newly occluded regions.
-                                if (abs(luma(incoming) - luma(current)) <= 34) {
-                                    val n = counts[target].toInt().coerceIn(1, 12)
-                                    output[target] = average(output[target], incoming, n)
-                                    counts[target] = min(n + 1, 12).toByte()
+
+                                // Reject moving/occluded pixels rather than blending ghost trails.
+                                if (abs(luma(incoming) - luma(reference[target])) <= 34) {
+                                    val count = counts[target].toInt().coerceIn(1, 12)
+                                    output[target] = average(output[target], incoming, count)
+                                    counts[target] = min(count + 1, 12).toByte()
                                 }
                             }
                         }
@@ -117,6 +139,7 @@ internal object TemporalStacker {
                         alignedBitmap.recycle()
                     }
                 }
+
                 return Bitmap.createBitmap(output, width, height, Bitmap.Config.ARGB_8888)
             } finally {
                 referenceBitmap.recycle()
@@ -126,22 +149,31 @@ internal object TemporalStacker {
         }
     }
 
-    private fun estimateShift(candidate: IntArray, reference: IntArray): Pair<Int, Int> {
+    private fun estimateShift(
+        candidate: IntArray,
+        reference: IntArray,
+        width: Int,
+        height: Int
+    ): Pair<Int, Int> {
         val sampleStep = 4
         var bestDx = 0
         var bestDy = 0
         var bestScore = Double.MAX_VALUE
+
         for (dy in -5..5) {
             for (dx in -7..7) {
                 var error = 0L
                 var samples = 0
-                for (y in 8 until ALIGN_HEIGHT - 8 step sampleStep) {
-                    val cy = y + dy
-                    if (cy !in 0 until ALIGN_HEIGHT) continue
-                    for (x in 8 until ALIGN_WIDTH - 8 step sampleStep) {
-                        val cx = x + dx
-                        if (cx !in 0 until ALIGN_WIDTH) continue
-                        error += abs(candidate[cy * ALIGN_WIDTH + cx] - reference[y * ALIGN_WIDTH + x])
+                for (y in 8 until height - 8 step sampleStep) {
+                    val candidateY = y + dy
+                    if (candidateY !in 0 until height) continue
+                    for (x in 8 until width - 8 step sampleStep) {
+                        val candidateX = x + dx
+                        if (candidateX !in 0 until width) continue
+                        error += abs(
+                            candidate[candidateY * width + candidateX] -
+                                reference[y * width + x]
+                        )
                         samples++
                     }
                 }
@@ -158,7 +190,8 @@ internal object TemporalStacker {
         return Pair(bestDx, bestDy)
     }
 
-    private fun makeGray(pixels: IntArray): IntArray = IntArray(pixels.size) { luma(pixels[it]) }
+    private fun makeGray(pixels: IntArray): IntArray =
+        IntArray(pixels.size) { luma(pixels[it]) }
 
     private fun luma(color: Int): Int =
         (0.299 * android.graphics.Color.red(color) +
@@ -166,10 +199,19 @@ internal object TemporalStacker {
             0.114 * android.graphics.Color.blue(color)).toInt()
 
     private fun average(existing: Int, incoming: Int, count: Int): Int {
-        val n = max(1, count)
-        val r = (android.graphics.Color.red(existing) * n + android.graphics.Color.red(incoming)) / (n + 1)
-        val g = (android.graphics.Color.green(existing) * n + android.graphics.Color.green(incoming)) / (n + 1)
-        val b = (android.graphics.Color.blue(existing) * n + android.graphics.Color.blue(incoming)) / (n + 1)
-        return android.graphics.Color.rgb(r, g, b)
+        val denominator = max(1, count)
+        val red = (
+            android.graphics.Color.red(existing) * denominator +
+                android.graphics.Color.red(incoming)
+            ) / (denominator + 1)
+        val green = (
+            android.graphics.Color.green(existing) * denominator +
+                android.graphics.Color.green(incoming)
+            ) / (denominator + 1)
+        val blue = (
+            android.graphics.Color.blue(existing) * denominator +
+                android.graphics.Color.blue(incoming)
+            ) / (denominator + 1)
+        return android.graphics.Color.rgb(red, green, blue)
     }
 }
