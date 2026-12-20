@@ -227,6 +227,8 @@ internal class DelayedMp4Recorder(
 
     private fun encodeVideoFrame(originalJpeg: ByteArray, enhancedJpeg: ByteArray?, captureTimestampMs: Long) {
         val codec = videoCodec ?: return
+        val pts = (captureTimestampMs - recordingStartTimestampMs) * 1_000L
+        if (pts <= lastVideoPtsUs) return
         val selected = when (mode) {
             RecordingMode.ORIGINAL -> originalJpeg
             RecordingMode.ENHANCED -> enhancedJpeg ?: originalJpeg
@@ -254,18 +256,13 @@ internal class DelayedMp4Recorder(
                 }
                 val image = codec.getInputImage(inputIndex)
                     ?: throw IllegalStateException("H.264 encoder has no flexible YUV input image")
-                try {
+                val inputSize = try {
                     writeBitmapToYuvImage(scaled, image)
+                    image.planes.sumOf { it.buffer.capacity() }
                 } finally {
                     image.close()
                 }
-                val pts = (captureTimestampMs - recordingStartTimestampMs) * 1_000L
-                if (pts <= lastVideoPtsUs) {
-                    codec.queueInputBuffer(inputIndex, 0, 0, maxOf(0L, lastVideoPtsUs), 0)
-                    return
-                }
                 lastVideoPtsUs = pts
-                val inputSize = image.planes.sumOf { it.buffer.capacity() }
                 codec.queueInputBuffer(inputIndex, 0, inputSize, pts, 0)
                 frameNumber++
                 drainCodec(codec, isVideo = true)
@@ -483,6 +480,10 @@ internal class DelayedMp4Recorder(
                 Thread.sleep(5)
             }
 
+            if (audioEnabled && audioTrack < 0) {
+                audioEnabled = false
+                onStatus("音声データを取得できなかったため映像のみ保存します")
+            }
             if (!muxerStarted) maybeStartMuxer()
             if (!muxerStarted) throw IllegalStateException("MP4 muxer did not start")
             muxer?.stop()
