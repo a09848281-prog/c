@@ -74,7 +74,7 @@ class MainActivity : android.app.Activity() {
     private var manualExposure = false
     private var manualIso = 800
     private var manualExposureNs = 100_000_000L
-    private var targetFps = 15
+    private var targetFps = 24
     private var maxFrameDurationNs = 250_000_000L
     private var aeCompensationRange: Range<Int>? = null
     private var aeCompensationStep = 0.0f
@@ -425,7 +425,15 @@ class MainActivity : android.app.Activity() {
             adapter = ArrayAdapter(
                 this@MainActivity,
                 android.R.layout.simple_spinner_dropdown_item,
-                fpsOptions.map { it.toString() + " FPS目標" }
+                fpsOptions.map {
+                    when (it) {
+                        8 -> "8 FPS・暗所優先"
+                        10 -> "10 FPS・暗所優先"
+                        24 -> "24 FPS・標準"
+                        30 -> "30 FPS・滑らかさ優先"
+                        else -> it.toString() + " FPS"
+                    }
+                }
             )
             setSelection(fpsOptions.indexOf(targetFps).coerceAtLeast(0))
             onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
@@ -444,6 +452,7 @@ class MainActivity : android.app.Activity() {
         }
         cameraRow.addView(torchButton, LinearLayout.LayoutParams(0, dp(48), 1f))
         root.addView(cameraRow)
+        root.addView(label("暗所優先は8〜10FPS（長い露光）。動きの滑らかさ優先は24〜30FPS。", 10f, false))
 
         manualButton = actionButton("露出: AUTO") {
             if (!manualExposureSupported) {
