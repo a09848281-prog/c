@@ -191,7 +191,6 @@ internal class ZeroDceEnhancer(context: Context) : AutoCloseable {
 
         val result = IntArray(pixelCount)
         val blend = strength.coerceIn(0, 100) / 100f
-        const valDetail@ run {
             val detailGain = 0.65f
             for (i in 0 until pixelCount) {
                 val original = originalPixels[i]
@@ -212,7 +211,6 @@ internal class ZeroDceEnhancer(context: Context) : AutoCloseable {
                 val b = (Color.blue(original) * (1f - blend) + correctedB * blend).toInt().coerceIn(0, 255)
                 result[i] = Color.rgb(r, g, b)
             }
-        }
         return Bitmap.createBitmap(result, source.width, source.height, Bitmap.Config.ARGB_8888)
     }
 
