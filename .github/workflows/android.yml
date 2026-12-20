@@ -39,8 +39,8 @@ jobs:
             https://huggingface.co/mlboydaisuke/zero-dce-litert/resolve/607e5d707ecb7d78c406b85721faeab9ba2123ac/zerodce_512.tflite \
             -o app/src/main/assets/zerodce_512.tflite
           echo "5df29ea762d9a287c80d83365d55f32b6435738f04de1fef2e17510990ae63d1  app/src/main/assets/zerodce_512.tflite" | sha256sum -c -
-          curl -fL --retry 4 --retry-all-errors \\
-            https://huggingface.co/litert-community/NAFNet-SIDD-width32-LiteRT/resolve/780c44a/nafnet_sidd_width32_fp16.tflite \\
+          curl -fL --retry 4 --retry-all-errors \
+            https://huggingface.co/litert-community/NAFNet-SIDD-width32-LiteRT/resolve/780c44a/nafnet_sidd_width32_fp16.tflite \
             -o app/src/main/assets/nafnet_sidd_width32_fp16.tflite
           echo "f8fbaa422411683c53e802cf7cc7cf9be0a0de00886ad4af057232e26b172a0c  app/src/main/assets/nafnet_sidd_width32_fp16.tflite" | sha256sum -c -
 
