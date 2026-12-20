@@ -35,7 +35,7 @@ internal class NightProcessingEngine(
     private val handler = Handler(thread.looper)
     private val busy = AtomicBoolean(false)
     private var frameCounter = 0
-    private var everyNFrames = 4
+    @Volatile private var everyNFrames = 4
     private var enhancer: ZeroDceEnhancer? = null
     @Volatile private var closed = false
 
