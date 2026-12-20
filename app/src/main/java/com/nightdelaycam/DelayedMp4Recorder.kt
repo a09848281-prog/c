@@ -90,6 +90,7 @@ internal class DelayedMp4Recorder(
 
     fun enqueueFrame(originalJpeg: ByteArray, enhancedJpeg: ByteArray?, captureTimestampMs: Long) {
         if (finishing || failed || captureTimestampMs < recordingStartTimestampMs) return
+        if (mode != RecordingMode.ORIGINAL && enhancedJpeg == null) return
         // A slow codec must never create an unbounded queue of copied camera frames.
         if (queuedVideoFrames.incrementAndGet() > MAX_QUEUED_VIDEO_FRAMES) {
             queuedVideoFrames.decrementAndGet()
@@ -602,7 +603,7 @@ internal class DelayedMp4Recorder(
         private const val AUDIO_SAMPLE_RATE = 48_000
         private const val AUDIO_BIT_RATE = 96_000
         private const val INPUT_TIMEOUT_US = 10_000L
-        private const val MAX_PENDING_SAMPLES = 100
+        private const val MAX_PENDING_SAMPLES = 600
         private const val MAX_QUEUED_AUDIO_CHUNKS = 5
         private const val MAX_QUEUED_VIDEO_FRAMES = 3
     }
