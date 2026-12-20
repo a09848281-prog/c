@@ -130,9 +130,12 @@ class MainActivity : android.app.Activity() {
                 }
                 val frame = frameBuffer.frameAtOrBefore(cursor)
                 if (frame != null) {
-                    val useEnhanced = aiStrength > 0
-                    val bytes = frame.preferredJpeg(useEnhanced)
-                    if (frame.timestampMs != lastDisplayedTimestamp || bytes !== lastDisplayedBytes) {
+                    // Never alternate between AI-enhanced and raw frames. When AI is enabled,
+                    // hold the last processed image until the next enhanced frame is ready.
+                    val bytes = if (aiStrength > 0) frame.enhancedJpeg else frame.originalJpeg
+                    if (bytes != null &&
+                        (frame.timestampMs != lastDisplayedTimestamp || bytes !== lastDisplayedBytes)
+                    ) {
                         lastDisplayedTimestamp = frame.timestampMs
                         lastDisplayedBytes = bytes
                         decoderHandler?.post {
