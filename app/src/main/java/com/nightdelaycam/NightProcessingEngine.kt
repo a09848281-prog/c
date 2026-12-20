@@ -136,17 +136,36 @@ internal class ZeroDceEnhancer(context: Context) : AutoCloseable {
 
     fun enhance(source: Bitmap, strength: Int): Bitmap {
         if (strength <= 0) return source.copy(Bitmap.Config.ARGB_8888, false)
-        val inputImage = Bitmap.createScaledBitmap(source, SIZE, CONTENT_HEIGHT, true)
+
+        // Fit without distortion and letterbox to the square model tensor.
+        val scale = min(SIZE.toFloat() / source.width, SIZE.toFloat() / source.height)
+        val contentWidth = (source.width * scale).toInt().coerceIn(1, SIZE)
+        val contentHeight = (source.height * scale).toInt().coerceIn(1, SIZE)
+        val offsetX = (SIZE - contentWidth) / 2
+        val offsetY = (SIZE - contentHeight) / 2
+
+        val inputImage = Bitmap.createScaledBitmap(source, contentWidth, contentHeight, true)
         val square = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
-        Canvas(square).apply {
-            drawColor(Color.BLACK)
-            drawBitmap(inputImage, 0f, PADDING.toFloat(), Paint(Paint.FILTER_BITMAP_FLAG))
+        try {
+            Canvas(square).apply {
+                drawColor(Color.BLACK)
+                drawBitmap(
+                    inputImage,
+                    offsetX.toFloat(),
+                    offsetY.toFloat(),
+                    Paint(Paint.FILTER_BITMAP_FLAG)
+                )
+            }
+        } finally {
+            if (inputImage !== source) inputImage.recycle()
         }
-        if (inputImage !== source) inputImage.recycle()
 
         val pixels = IntArray(SIZE * SIZE)
-        square.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
-        square.recycle()
+        try {
+            square.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
+        } finally {
+            square.recycle()
+        }
 
         input.clear()
         for (color in pixels) {
@@ -159,21 +178,21 @@ internal class ZeroDceEnhancer(context: Context) : AutoCloseable {
         interpreter.run(input, output)
         output.rewind()
 
-        // Build the model's low-frequency enhancement at network resolution.
-        val modelPixels = IntArray(SIZE * CONTENT_HEIGHT)
-        for (y in 0 until CONTENT_HEIGHT) {
-            for (x in 0 until SIZE) {
-                val modelIndex = ((y + PADDING) * SIZE + x) * 3
+        val modelPixels = IntArray(contentWidth * contentHeight)
+        for (y in 0 until contentHeight) {
+            for (x in 0 until contentWidth) {
+                val modelIndex = ((y + offsetY) * SIZE + x + offsetX) * 3 * 4
                 val r = (output.getFloat(modelIndex).coerceIn(0f, 1f) * 255f).toInt()
                 val g = (output.getFloat(modelIndex + 4).coerceIn(0f, 1f) * 255f).toInt()
                 val b = (output.getFloat(modelIndex + 8).coerceIn(0f, 1f) * 255f).toInt()
-                modelPixels[y * SIZE + x] = Color.rgb(r, g, b)
+                modelPixels[y * contentWidth + x] = Color.rgb(r, g, b)
             }
         }
+
         val modelSmall = Bitmap.createBitmap(
-            modelPixels, SIZE, CONTENT_HEIGHT, Bitmap.Config.ARGB_8888
+            modelPixels, contentWidth, contentHeight, Bitmap.Config.ARGB_8888
         )
-        val sourceSmall = Bitmap.createScaledBitmap(source, SIZE, CONTENT_HEIGHT, true)
+        val sourceSmall = Bitmap.createScaledBitmap(source, contentWidth, contentHeight, true)
         val modelLarge = Bitmap.createScaledBitmap(modelSmall, source.width, source.height, true)
         val sourceLowLarge = Bitmap.createScaledBitmap(sourceSmall, source.width, source.height, true)
         modelSmall.recycle()
@@ -191,26 +210,23 @@ internal class ZeroDceEnhancer(context: Context) : AutoCloseable {
 
         val result = IntArray(pixelCount)
         val blend = strength.coerceIn(0, 100) / 100f
-            val detailGain = 0.65f
-            for (i in 0 until pixelCount) {
-                val original = originalPixels[i]
-                val base = sourceLowPixels[i]
-                val model = modelPixelsLarge[i]
-
-                // Re-inject high-frequency detail from the full-resolution source after
-                // the 512x288 neural pass so the model resize does not erase fine texture.
-                val rDetail = Color.red(original) - Color.red(base)
-                val gDetail = Color.green(original) - Color.green(base)
-                val bDetail = Color.blue(original) - Color.blue(base)
-                val correctedR = (Color.red(model) + rDetail * detailGain).coerceIn(0f, 255f)
-                val correctedG = (Color.green(model) + gDetail * detailGain).coerceIn(0f, 255f)
-                val correctedB = (Color.blue(model) + bDetail * detailGain).coerceIn(0f, 255f)
-
-                val r = (Color.red(original) * (1f - blend) + correctedR * blend).toInt().coerceIn(0, 255)
-                val g = (Color.green(original) * (1f - blend) + correctedG * blend).toInt().coerceIn(0, 255)
-                val b = (Color.blue(original) * (1f - blend) + correctedB * blend).toInt().coerceIn(0, 255)
-                result[i] = Color.rgb(r, g, b)
-            }
+        val detailGain = 0.65f
+        for (i in 0 until pixelCount) {
+            val original = originalPixels[i]
+            val base = sourceLowPixels[i]
+            val model = modelPixelsLarge[i]
+            // Restore high-frequency source detail after the 512px neural pass.
+            val rDetail = Color.red(original) - Color.red(base)
+            val gDetail = Color.green(original) - Color.green(base)
+            val bDetail = Color.blue(original) - Color.blue(base)
+            val correctedR = (Color.red(model) + rDetail * detailGain).coerceIn(0f, 255f)
+            val correctedG = (Color.green(model) + gDetail * detailGain).coerceIn(0f, 255f)
+            val correctedB = (Color.blue(model) + bDetail * detailGain).coerceIn(0f, 255f)
+            val r = (Color.red(original) * (1f - blend) + correctedR * blend).toInt().coerceIn(0, 255)
+            val g = (Color.green(original) * (1f - blend) + correctedG * blend).toInt().coerceIn(0, 255)
+            val b = (Color.blue(original) * (1f - blend) + correctedB * blend).toInt().coerceIn(0, 255)
+            result[i] = Color.rgb(r, g, b)
+        }
         return Bitmap.createBitmap(result, source.width, source.height, Bitmap.Config.ARGB_8888)
     }
 
