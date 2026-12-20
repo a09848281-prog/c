@@ -182,7 +182,7 @@ class MainActivity : android.app.Activity() {
                             " frames  •  " + (frameBuffer.bytesInUse() / (1024 * 1024)) + "MB"
                 }
                 if (!timelineTracking && oldest != null && newest != null) {
-                    val playableEnd = max(oldest, newest - MINIMUM_LIVE_DELAY_MS)
+                    val playableEnd = max(oldest, newest - delaySeconds * 1_000L)
                     val current = (playbackCursorMs ?: liveTarget).coerceIn(oldest, playableEnd)
                     val span = max(1L, playableEnd - oldest)
                     timelineSeek.progress =
@@ -321,7 +321,7 @@ class MainActivity : android.app.Activity() {
                     if (!fromUser) return
                     val oldest = frameBuffer.oldestTimestampMs() ?: return
                     val newest = frameBuffer.newestTimestampMs() ?: return
-                    val end = max(oldest, newest - MINIMUM_LIVE_DELAY_MS)
+                    val end = max(oldest, newest - delaySeconds * 1_000L)
                     playbackCursorMs = oldest + ((end - oldest) * progress / max(1, max))
                 }
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {
@@ -936,7 +936,7 @@ class MainActivity : android.app.Activity() {
     private fun skipPlayback(deltaMs: Long) {
         val oldest = frameBuffer.oldestTimestampMs() ?: return
         val newest = frameBuffer.newestTimestampMs() ?: return
-        val end = max(oldest, newest - MINIMUM_LIVE_DELAY_MS)
+        val end = max(oldest, newest - delaySeconds * 1_000L)
         val current = playbackCursorMs ?: (SystemClock.elapsedRealtime() - delaySeconds * 1_000L)
         playbackCursorMs = (current + deltaMs).coerceIn(oldest, end)
         playbackPlaying = false
@@ -1067,7 +1067,7 @@ class MainActivity : android.app.Activity() {
         private const val REQUEST_AUDIO_PERMISSION = 411
         private const val JPEG_QUALITY = 52
         private const val DEFAULT_AI_STRENGTH = 75
-        private const val MINIMUM_LIVE_DELAY_MS = 5_000L
+        private const val delaySeconds * 1_000L = 5_000L
         private const val MAX_MANUAL_EXPOSURE_NS = 100_000_000L
     }
 }
