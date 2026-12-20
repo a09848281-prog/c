@@ -80,7 +80,9 @@ internal class DelayFrameBuffer(
     @Synchronized
     fun bufferedDurationMs(): Long {
         if (frames.size < 2) return 0L
-        return (frames.peekLast().timestampMs - frames.peekFirst().timestampMs).coerceAtLeast(0L)
+        val first = frames.peekFirst() ?: return 0L
+        val last = frames.peekLast() ?: return 0L
+        return (last.timestampMs - first.timestampMs).coerceAtLeast(0L)
     }
 
     @Synchronized fun frameCount(): Int = frames.size
@@ -95,7 +97,7 @@ internal class DelayFrameBuffer(
     private fun prune(nowMs: Long) {
         val oldestAllowed = nowMs - maxAgeMs
         while (frames.isNotEmpty()) {
-            val first = frames.peekFirst()
+            val first = frames.peekFirst() ?: break
             val overAge = first.timestampMs < oldestAllowed
             val overLimit = bytesInUse > maxBytes || frames.size > maxFrames
             if (!overAge && !overLimit) break
