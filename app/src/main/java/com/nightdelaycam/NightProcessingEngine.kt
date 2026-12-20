@@ -271,16 +271,37 @@ internal class NafNetDenoiser(context: Context) : AutoCloseable {
 
 internal class ZeroDceEnhancer(context: Context) : AutoCloseable {
     private val interpreter: Interpreter
+    private var gpuDelegate: GpuDelegate? = null
     private val input = ByteBuffer.allocateDirect(MODEL_BYTES).order(ByteOrder.nativeOrder())
     private val output = ByteBuffer.allocateDirect(MODEL_BYTES).order(ByteOrder.nativeOrder())
+    val backendLabel: String
 
     init {
         val bytes = context.assets.open("zerodce_512.tflite").use { it.readBytes() }
         val model = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
         model.put(bytes)
         model.rewind()
-        val options = Interpreter.Options().setNumThreads(2)
-        interpreter = Interpreter(model, options)
+
+        val delegate = try { GpuDelegate() } catch (_: Throwable) { null }
+        val gpuInterpreter = if (delegate != null) {
+            try {
+                Interpreter(model, Interpreter.Options().addDelegate(delegate).setNumThreads(2))
+            } catch (_: Throwable) {
+                try { delegate.close() } catch (_: Throwable) { }
+                model.rewind()
+                null
+            }
+        } else null
+
+        if (gpuInterpreter != null) {
+            interpreter = gpuInterpreter
+            gpuDelegate = delegate
+            backendLabel = "GPU"
+        } else {
+            interpreter = Interpreter(model, Interpreter.Options().setNumThreads(2))
+            backendLabel = "CPU fallback"
+        }
+
         require(interpreter.getInputTensor(0).shape().contentEquals(intArrayOf(1, SIZE, SIZE, 3))) {
             "Zero-DCE input tensor shape mismatch"
         }
@@ -392,6 +413,8 @@ internal class ZeroDceEnhancer(context: Context) : AutoCloseable {
 
     override fun close() {
         interpreter.close()
+        try { gpuDelegate?.close() } catch (_: Exception) { }
+        gpuDelegate = null
     }
 
     companion object {
@@ -402,37 +425,88 @@ internal class ZeroDceEnhancer(context: Context) : AutoCloseable {
     }
 }
 
-/** Fallback used when the model fails or AI strength is set to zero. */
+/** Per-frame adaptive exposure lift plus a stronger post-neural tone curve. */
 internal object NightImageFilters {
-    fun gentleTone(source: Bitmap): Bitmap {
-        val scaled = Bitmap.createScaledBitmap(source, source.width, source.height, true)
-        val pixels = IntArray(scaled.width * scaled.height)
-        scaled.getPixels(pixels, 0, scaled.width, 0, 0, scaled.width, scaled.height)
-        var totalLuma = 0.0
-        for (color in pixels) {
-            totalLuma += Color.red(color) * 0.299 +
-                Color.green(color) * 0.587 + Color.blue(color) * 0.114
+    /**
+     * Fast histogram-adaptive luma curve applied directly to each NV21 camera frame.
+     * The heavier NAFNet/Zero-DCE models then refine selected delayed frames.
+     */
+    fun brightenNv21(nv21: ByteArray, width: Int, height: Int) {
+        val ySize = width * height
+        if (nv21.size < ySize + ySize / 2 || ySize <= 0) return
+        val histogram = IntArray(256)
+        var samples = 0
+        var index = 0
+        while (index < ySize) {
+            histogram[nv21[index].toInt() and 0xFF]++
+            samples++
+            index += 32
         }
-        val mean = totalLuma / max(1, pixels.size)
-        val gamma = when {
-            mean < 35.0 -> 0.62
-            mean < 65.0 -> 0.72
-            mean < 100.0 -> 0.82
-            else -> 0.94
+        val median = percentile(histogram, samples, 0.50).coerceAtLeast(1)
+        val p95 = percentile(histogram, samples, 0.95)
+        val desiredMid = if (p95 > 238) 88f else 102f
+        val gamma = (ln(desiredMid / 255f) / ln(median / 255f)).coerceIn(0.24f, 0.88f)
+        val lut = IntArray(256) { value ->
+            val x = value / 255f
+            val raised = 255f * x.pow(gamma)
+            // Soft shoulder protects lamps and other highlights.
+            (raised - max(0f, raised - 220f) * 0.28f).toInt().coerceIn(0, 255)
         }
-        val lut = IntArray(256) { i ->
-            (255.0 * Math.pow(i / 255.0, gamma)).toInt().coerceIn(0, 255)
+        for (i in 0 until ySize) {
+            nv21[i] = lut[nv21[i].toInt() and 0xFF].toByte()
         }
+    }
+
+    /**
+     * Shadow recovery after Zero-DCE. Apply a luminance offset rather than
+     * stretching RGB channels independently to retain more natural colors.
+     */
+    fun strongTone(source: Bitmap): Bitmap {
+        val width = source.width
+        val height = source.height
+        val pixels = IntArray(width * height)
+        source.getPixels(pixels, 0, width, 0, 0, width, height)
+        val histogram = IntArray(256)
+        for (color in pixels) histogram[luma(color)]++
+
+        val median = percentile(histogram, pixels.size, 0.50).coerceAtLeast(1)
+        val p95 = percentile(histogram, pixels.size, 0.95)
+        val desiredMid = if (p95 > 242) 92f else 112f
+        val gamma = (ln(desiredMid / 255f) / ln(median / 255f)).coerceIn(0.28f, 0.90f)
+        val lut = IntArray(256) { value ->
+            val x = value / 255f
+            val raised = 255f * x.pow(gamma)
+            (raised - max(0f, raised - 226f) * 0.32f).toInt().coerceIn(0, 255)
+        }
+
         for (i in pixels.indices) {
             val c = pixels[i]
+            val oldY = luma(c)
+            val delta = lut[oldY] - oldY
             pixels[i] = Color.rgb(
-                lut[Color.red(c)],
-                lut[Color.green(c)],
-                lut[Color.blue(c)]
+                (Color.red(c) + delta).coerceIn(0, 255),
+                (Color.green(c) + delta).coerceIn(0, 255),
+                (Color.blue(c) + delta).coerceIn(0, 255)
             )
         }
-        val result = Bitmap.createBitmap(pixels, scaled.width, scaled.height, Bitmap.Config.ARGB_8888)
-        if (scaled !== source) scaled.recycle()
-        return result
+        return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
     }
+
+    /** Legacy fallback entry point. */
+    fun gentleTone(source: Bitmap): Bitmap = strongTone(source)
+
+    private fun percentile(histogram: IntArray, total: Int, fraction: Double): Int {
+        if (total <= 0) return 0
+        val target = (total * fraction).toInt().coerceAtLeast(1)
+        var accumulated = 0
+        for (i in histogram.indices) {
+            accumulated += histogram[i]
+            if (accumulated >= target) return i
+        }
+        return 255
+    }
+
+    private fun luma(color: Int): Int =
+        (Color.red(color) * 0.299 + Color.green(color) * 0.587 +
+            Color.blue(color) * 0.114).toInt().coerceIn(0, 255)
 }
