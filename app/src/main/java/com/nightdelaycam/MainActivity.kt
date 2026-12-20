@@ -114,6 +114,7 @@ class MainActivity : android.app.Activity() {
 
     private val playbackTicker = object : Runnable {
         override fun run() {
+            if (!activityResumed) return
             val now = SystemClock.elapsedRealtime()
             val delta = if (lastTickMs == 0L) 40L else (now - lastTickMs).coerceIn(15L, 120L)
             lastTickMs = now
@@ -143,12 +144,20 @@ class MainActivity : android.app.Activity() {
                             val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                             if (decoded != null) {
                                 mainHandler.post {
-                                    if (!isFinishing && cameraWanted) {
+                                    if (!isFinishing && !isDestroyed && activityResumed && cameraWanted) {
                                         previewImage.setImageBitmap(decoded)
-                                        lastBitmap?.recycle()
                                         lastBitmap = decoded
                                     } else {
                                         decoded.recycle()
+                                    }
+                                }
+                            } else {
+                                mainHandler.post {
+                                    if (lastDisplayedTimestamp == frame.timestampMs &&
+                                        lastDisplayedBytes === bytes
+                                    ) {
+                                        lastDisplayedTimestamp = -1L
+                                        lastDisplayedBytes = null
                                     }
                                 }
                             }
@@ -192,7 +201,7 @@ class MainActivity : android.app.Activity() {
                         if (playbackPlaying) "  •  再生中" else "  •  一時停止"
                 }
             }
-            mainHandler.postDelayed(this, 40L)
+            if (activityResumed) mainHandler.postDelayed(this, 40L)
         }
     }
 
@@ -230,7 +239,6 @@ class MainActivity : android.app.Activity() {
         nightProcessor = null
         decoderThread?.quitSafely()
         cameraThread?.quitSafely()
-        lastBitmap?.recycle()
         super.onDestroy()
     }
 
