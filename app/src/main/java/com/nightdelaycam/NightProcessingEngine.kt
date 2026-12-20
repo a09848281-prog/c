@@ -250,9 +250,9 @@ internal class NafNetDenoiser(context: Context) : AutoCloseable {
             val a = original[i]
             val b = clean[i]
             mixed[i] = Color.rgb(
-                (Color.red(b) * 0.84f + Color.red(a) * 0.16f).toInt().coerceIn(0, 255),
-                (Color.green(b) * 0.84f + Color.green(a) * 0.16f).toInt().coerceIn(0, 255),
-                (Color.blue(b) * 0.84f + Color.blue(a) * 0.16f).toInt().coerceIn(0, 255)
+                (Color.red(b) * 0.90f + Color.red(a) * 0.10f).toInt().coerceIn(0, 255),
+                (Color.green(b) * 0.90f + Color.green(a) * 0.10f).toInt().coerceIn(0, 255),
+                (Color.blue(b) * 0.90f + Color.blue(a) * 0.10f).toInt().coerceIn(0, 255)
             )
         }
         return Bitmap.createBitmap(mixed, source.width, source.height, Bitmap.Config.ARGB_8888)
@@ -414,8 +414,91 @@ internal class ZeroDceEnhancer(context: Context) : AutoCloseable {
 /** Per-frame adaptive exposure lift plus a stronger post-neural tone curve. */
 internal object NightImageFilters {
     /**
-     * Fast histogram-adaptive luma curve applied directly to each NV21 camera frame.
-     * The heavier NAFNet/Zero-DCE models then refine selected delayed frames.
+     * Fast edge-aware spatial denoising on NV21, before shadow lifting.
+     * Luma and chroma are filtered independently so color speckles are reduced
+     * without smearing luminance edges as much as a plain RGB blur would.
+     */
+    fun spatialDenoiseNv21(nv21: ByteArray, width: Int, height: Int) {
+        val ySize = width * height
+        if (width < 4 || height < 4 || width % 2 != 0 || height % 2 != 0 ||
+            nv21.size < ySize + ySize / 2
+        ) return
+
+        val sourceY = nv21.copyOfRange(0, ySize)
+        // 5-tap bilateral-like luma filter. Noise is reduced more in shadows,
+        // while large local gradients protect real edges and fine detail.
+        for (y in 1 until height - 1) {
+            val row = y * width
+            for (x in 1 until width - 1) {
+                val index = row + x
+                val center = sourceY[index].toInt() and 0xFF
+                val left = sourceY[index - 1].toInt() and 0xFF
+                val right = sourceY[index + 1].toInt() and 0xFF
+                val up = sourceY[index - width].toInt() and 0xFF
+                val down = sourceY[index + width].toInt() and 0xFF
+
+                val wl = rangeWeight(kotlin.math.abs(left - center), 28f)
+                val wr = rangeWeight(kotlin.math.abs(right - center), 28f)
+                val wu = rangeWeight(kotlin.math.abs(up - center), 28f)
+                val wd = rangeWeight(kotlin.math.abs(down - center), 28f)
+                val totalWeight = 3f + wl + wr + wu + wd
+                val smooth = (
+                    center * 3f + left * wl + right * wr + up * wu + down * wd
+                ) / totalWeight
+
+                val shadow = ((150 - center).coerceIn(0, 150)) / 150f
+                val gradient = max(
+                    kotlin.math.abs(left - right),
+                    kotlin.math.abs(up - down)
+                )
+                val edgeProtection = (1f - gradient / 150f).coerceIn(0.34f, 1f)
+                val amount = (0.20f + 0.42f * shadow) * edgeProtection
+                nv21[index] = (center * (1f - amount) + smooth * amount)
+                    .toInt().coerceIn(0, 255).toByte()
+            }
+        }
+
+        // Chroma is already 4:2:0 subsampled. A separate edge-aware cross filter
+        // removes colored speckles (red/blue blotches) with less visible detail loss.
+        val uvStart = ySize
+        val uvSource = nv21.copyOfRange(uvStart, nv21.size)
+        val chromaWidth = width / 2
+        val chromaHeight = height / 2
+        for (cy in 1 until chromaHeight - 1) {
+            for (cx in 1 until chromaWidth - 1) {
+                val uvIndex = cy * width + cx * 2
+                val yIndex = (cy * 2) * width + cx * 2
+                val centerY = sourceY[yIndex].toInt() and 0xFF
+                val neighborOffsets = intArrayOf(-width, -2, 2, width)
+                val neighborYOffsets = intArrayOf(-2 * width, -2, 2, 2 * width)
+
+                for (channel in 0..1) {
+                    val localIndex = uvIndex + channel
+                    val center = uvSource[localIndex].toInt() and 0xFF
+                    var weighted = center * 4f
+                    var weights = 4f
+                    for (n in neighborOffsets.indices) {
+                        val neighbor = uvSource[localIndex + neighborOffsets[n]].toInt() and 0xFF
+                        val neighborY = sourceY[yIndex + neighborYOffsets[n]].toInt() and 0xFF
+                        val edgeWeight = rangeWeight(kotlin.math.abs(neighborY - centerY), 42f)
+                        weighted += neighbor * edgeWeight
+                        weights += edgeWeight
+                    }
+                    val smooth = weighted / weights
+                    val shadow = ((150 - centerY).coerceIn(0, 150)) / 150f
+                    val amount = 0.30f + 0.28f * shadow
+                    nv21[uvStart + localIndex] =
+                        (center * (1f - amount) + smooth * amount)
+                            .toInt().coerceIn(0, 255).toByte()
+                }
+            }
+        }
+    }
+
+    /**
+     * Adaptive shadow lift applied to every captured frame.
+     * The median is moved higher than the previous build, while a soft shoulder
+     * keeps lamps and other bright areas from clipping as quickly.
      */
     fun brightenNv21(nv21: ByteArray, width: Int, height: Int) {
         val ySize = width * height
@@ -430,13 +513,17 @@ internal object NightImageFilters {
         }
         val median = percentile(histogram, samples, 0.50).coerceAtLeast(1)
         val p95 = percentile(histogram, samples, 0.95)
-        val desiredMid = if (p95 > 238) 88f else 102f
-        val gamma = (ln(desiredMid / 255f) / ln(median / 255f)).coerceIn(0.24f, 0.88f)
+        val desiredMid = when {
+            p95 >= 250 -> 106f
+            p95 >= 232 -> 116f
+            else -> 128f
+        }
+        val gamma = (ln(desiredMid / 255f) / ln(median / 255f)).coerceIn(0.18f, 0.92f)
         val lut = IntArray(256) { value ->
             val x = value / 255f
             val raised = 255f * x.pow(gamma)
-            // Soft shoulder protects lamps and other highlights.
-            (raised - max(0f, raised - 220f) * 0.28f).toInt().coerceIn(0, 255)
+            val shoulder = if (raised > 212f) 212f + (raised - 212f) * 0.60f else raised
+            shoulder.toInt().coerceIn(0, 255)
         }
         for (i in 0 until ySize) {
             nv21[i] = lut[nv21[i].toInt() and 0xFF].toByte()
@@ -444,8 +531,8 @@ internal object NightImageFilters {
     }
 
     /**
-     * Shadow recovery after Zero-DCE. Apply a luminance offset rather than
-     * stretching RGB channels independently to retain more natural colors.
+     * Second shadow recovery pass after the neural enhancer. It operates on
+     * luminance deltas, rather than independently stretching RGB channels.
      */
     fun strongTone(source: Bitmap): Bitmap {
         val width = source.width
@@ -457,22 +544,27 @@ internal object NightImageFilters {
 
         val median = percentile(histogram, pixels.size, 0.50).coerceAtLeast(1)
         val p95 = percentile(histogram, pixels.size, 0.95)
-        val desiredMid = if (p95 > 242) 92f else 112f
-        val gamma = (ln(desiredMid / 255f) / ln(median / 255f)).coerceIn(0.28f, 0.90f)
+        val desiredMid = when {
+            p95 > 242 -> 108f
+            p95 > 222 -> 118f
+            else -> 130f
+        }
+        val gamma = (ln(desiredMid / 255f) / ln(median / 255f)).coerceIn(0.20f, 0.94f)
         val lut = IntArray(256) { value ->
             val x = value / 255f
             val raised = 255f * x.pow(gamma)
-            (raised - max(0f, raised - 226f) * 0.32f).toInt().coerceIn(0, 255)
+            val shoulder = if (raised > 216f) 216f + (raised - 216f) * 0.58f else raised
+            shoulder.toInt().coerceIn(0, 255)
         }
 
         for (i in pixels.indices) {
-            val c = pixels[i]
-            val oldY = luma(c)
+            val color = pixels[i]
+            val oldY = luma(color)
             val delta = lut[oldY] - oldY
             pixels[i] = Color.rgb(
-                (Color.red(c) + delta).coerceIn(0, 255),
-                (Color.green(c) + delta).coerceIn(0, 255),
-                (Color.blue(c) + delta).coerceIn(0, 255)
+                (Color.red(color) + delta).coerceIn(0, 255),
+                (Color.green(color) + delta).coerceIn(0, 255),
+                (Color.blue(color) + delta).coerceIn(0, 255)
             )
         }
         return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
@@ -480,6 +572,9 @@ internal object NightImageFilters {
 
     /** Legacy fallback entry point. */
     fun gentleTone(source: Bitmap): Bitmap = strongTone(source)
+
+    private fun rangeWeight(difference: Int, sigma: Float): Float =
+        1f / (1f + difference / sigma)
 
     private fun percentile(histogram: IntArray, total: Int, fraction: Double): Int {
         if (total <= 0) return 0
