@@ -526,6 +526,9 @@ internal class DelayedMp4Recorder(
                 throw IllegalStateException("AAC encoder did not reach end-of-stream")
             }
 
+            if (frameNumber == 0L) {
+                throw IllegalStateException("遅延バッファから録画フレームを取得できませんでした")
+            }
             if (audioEnabled && audioTrack < 0) {
                 audioEnabled = false
                 onStatus("音声データを取得できなかったため映像のみ保存します")
