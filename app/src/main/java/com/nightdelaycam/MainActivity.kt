@@ -56,6 +56,7 @@ class MainActivity : android.app.Activity() {
     private var cameraOpening = false
     private var torchEnabled = false
     private var flashAvailable = false
+    private var cameraTimestampIsRealtime = false
     private var delaySeconds = 5
     private var targetFps = 15
     private var lastSubmittedTimestamp = -1L
@@ -360,6 +361,9 @@ class MainActivity : android.app.Activity() {
 
             selectedCameraId = cameraId
             val characteristics = manager.getCameraCharacteristics(cameraId)
+            cameraTimestampIsRealtime =
+                characteristics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+                    CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
             flashAvailable = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
             torchButton.isEnabled = flashAvailable
             if (!flashAvailable) {
@@ -390,11 +394,18 @@ class MainActivity : android.app.Activity() {
                         null
                     } ?: return@setOnImageAvailableListener
 
+                    val captureTimestampMs =
+                        if (cameraTimestampIsRealtime && image.timestamp > 0L) {
+                            image.timestamp / 1_000_000L
+                        } else {
+                            SystemClock.elapsedRealtime()
+                        }
                     try {
                         val jpeg = imageToJpeg(image)
                         if (jpeg != null && cameraWanted) {
                             frameBuffer.add(
-                                DelayFrameBuffer.Frame(SystemClock.elapsedRealtime(), jpeg)
+                                DelayFrameBuffer.Frame(captureTimestampMs, jpeg),
+                                nowMs = SystemClock.elapsedRealtime()
                             )
                         }
                     } catch (_: Exception) {
@@ -422,9 +433,10 @@ class MainActivity : android.app.Activity() {
                     camera.close()
                     if (cameraDevice == camera) cameraDevice = null
                     runOnUiThread {
-                        statusText.text = "カメラ接続が切断されました"
                         cameraWanted = false
+                        stopCapture(clearBuffer = true)
                         startButton.text = "カメラ開始"
+                        statusText.text = "カメラ接続が切断されました"
                     }
                 }
 
@@ -433,9 +445,10 @@ class MainActivity : android.app.Activity() {
                     camera.close()
                     if (cameraDevice == camera) cameraDevice = null
                     runOnUiThread {
-                        statusText.text = "カメラエラー: " + error
                         cameraWanted = false
+                        stopCapture(clearBuffer = true)
                         startButton.text = "カメラ開始"
+                        statusText.text = "カメラエラー: " + error
                     }
                 }
             }, cameraHandler)
@@ -443,17 +456,17 @@ class MainActivity : android.app.Activity() {
                 chosenSize.width + "×" + chosenSize.height
         } catch (error: SecurityException) {
             cameraWanted = false
-            cameraOpening = false
+            stopCapture(clearBuffer = true)
             startButton.text = "カメラ開始"
             statusText.text = "カメラ権限を確認してください"
         } catch (error: CameraAccessException) {
             cameraWanted = false
-            cameraOpening = false
+            stopCapture(clearBuffer = true)
             startButton.text = "カメラ開始"
             statusText.text = "カメラを開けません: " + error.reason
         } catch (error: Exception) {
             cameraWanted = false
-            cameraOpening = false
+            stopCapture(clearBuffer = true)
             startButton.text = "カメラ開始"
             statusText.text = "起動失敗: " + error.javaClass.simpleName
         }
@@ -496,9 +509,10 @@ class MainActivity : android.app.Activity() {
                     override fun onConfigureFailed(session: CameraCaptureSession) {
                         session.close()
                         runOnUiThread {
-                            statusText.text = "カメラ出力セッションを作成できません"
                             cameraWanted = false
+                            stopCapture(clearBuffer = true)
                             startButton.text = "カメラ開始"
+                            statusText.text = "カメラ出力セッションを作成できません"
                         }
                     }
                 },
@@ -506,6 +520,9 @@ class MainActivity : android.app.Activity() {
             )
         } catch (error: CameraAccessException) {
             runOnUiThread {
+                cameraWanted = false
+                stopCapture(clearBuffer = true)
+                startButton.text = "カメラ開始"
                 statusText.text = "セッション作成失敗: " + error.reason
             }
         }
