@@ -482,28 +482,48 @@ internal class DelayedMp4Recorder(
             drainPendingAudioChunks()
 
             val video = videoCodec
-            if (video != null && !videoEos) {
-                val index = video.dequeueInputBuffer(INPUT_TIMEOUT_US)
-                if (index >= 0) {
-                    video.queueInputBuffer(index, 0, 0,
-                        (lastVideoPtsUs + 1L).coerceAtLeast(0L),
-                        MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                }
-            }
             val audio = audioCodec
-            if (audioEnabled && audio != null && !audioEos) {
-                val index = audio.dequeueInputBuffer(INPUT_TIMEOUT_US)
-                if (index >= 0) {
-                    val pts = audioStartOffsetUs +
-                        audioSampleFrames * 1_000_000L / AUDIO_SAMPLE_RATE
-                    audio.queueInputBuffer(index, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            var videoEosQueued = video == null || videoEos
+            var audioEosQueued = !audioEnabled || audio == null || audioEos
+
+            // Retry input-buffer acquisition until EOS is actually queued, then drain
+            // both encoders to EOS. Never publish a file with a silently truncated tail.
+            for (attempt in 0 until 600) {
+                if (!videoEosQueued) {
+                    val index = video!!.dequeueInputBuffer(INPUT_TIMEOUT_US)
+                    if (index >= 0) {
+                        video.queueInputBuffer(
+                            index, 0, 0, (lastVideoPtsUs + 1L).coerceAtLeast(0L),
+                            MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                        )
+                        videoEosQueued = true
+                    }
                 }
-            }
-            for (attempt in 0 until 120) {
-                if (videoCodec != null && !videoEos) drainCodec(videoCodec!!, true)
-                if (audioEnabled && audioCodec != null && !audioEos) drainCodec(audioCodec!!, false)
-                if (videoEos && (!audioEnabled || audioEos)) break
+                if (!audioEosQueued) {
+                    val index = audio!!.dequeueInputBuffer(INPUT_TIMEOUT_US)
+                    if (index >= 0) {
+                        val pts = audioStartOffsetUs +
+                            audioSampleFrames * 1_000_000L / AUDIO_SAMPLE_RATE
+                        audio.queueInputBuffer(
+                            index, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                        )
+                        audioEosQueued = true
+                    }
+                }
+
+                if (video != null && !videoEos) drainCodec(video, isVideo = true)
+                if (audioEnabled && audio != null && !audioEos) drainCodec(audio, isVideo = false)
+
+                if ((videoEos || video == null) && (audioEos || !audioEnabled || audio == null)) {
+                    break
+                }
                 Thread.sleep(5)
+            }
+            if (!videoEos && video != null) {
+                throw IllegalStateException("H.264 encoder did not reach end-of-stream")
+            }
+            if (audioEnabled && audioTrack >= 0 && !audioEos) {
+                throw IllegalStateException("AAC encoder did not reach end-of-stream")
             }
 
             if (audioEnabled && audioTrack < 0) {
