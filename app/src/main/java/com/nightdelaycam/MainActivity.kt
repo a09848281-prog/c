@@ -33,7 +33,6 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
-import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
 import kotlin.math.abs
 
@@ -67,7 +66,7 @@ class MainActivity : android.app.Activity() {
     private lateinit var statusText: TextView
     private lateinit var delayText: TextView
     private lateinit var torchButton: Button
-    private lateinit var startButton
+    private lateinit var startButton: Button
 
     private val fpsOptions = listOf(15, 20, 24, 30)
 
@@ -315,8 +314,7 @@ class MainActivity : android.app.Activity() {
     }
 
     private fun hasCameraPermission(): Boolean =
-        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
+        checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
     private fun requestCameraPermission() {
         requestPermissions(arrayOf(Manifest.permission.CAMERA), REQUEST_CAMERA_PERMISSION)
