@@ -626,7 +626,7 @@ internal class DelayedMp4Recorder(
         private const val AUDIO_SAMPLE_RATE = 48_000
         private const val AUDIO_BIT_RATE = 96_000
         private const val INPUT_TIMEOUT_US = 10_000L
-        private const val MAX_PENDING_SAMPLES = 600
+        private const val MAX_PENDING_SAMPLES = 2_200
         private const val MAX_QUEUED_AUDIO_CHUNKS = 5
         private const val MAX_QUEUED_VIDEO_FRAMES = 3
     }
