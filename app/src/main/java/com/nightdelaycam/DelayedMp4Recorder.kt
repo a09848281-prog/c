@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -46,6 +47,7 @@ internal class DelayedMp4Recorder(
     private val worker = HandlerThread("NightDelayRecorder").also { it.start() }
     private val handler = Handler(worker.looper)
     private val requestedAudio = includeAudio
+    private val recordingStartTimestampMs = SystemClock.elapsedRealtime()
     private val audioActive = AtomicBoolean(false)
     private val queuedAudioChunks = AtomicInteger(0)
 
@@ -81,14 +83,14 @@ internal class DelayedMp4Recorder(
         handler.post { startInternal() }
     }
 
-    fun enqueueFrame(originalJpeg: ByteArray, enhancedJpeg: ByteArray?) {
-        if (finishing || failed) return
+    fun enqueueFrame(originalJpeg: ByteArray, enhancedJpeg: ByteArray?, captureTimestampMs: Long) {
+        if (finishing || failed || captureTimestampMs < recordingStartTimestampMs) return
         val originalCopy = originalJpeg.copyOf()
         val enhancedCopy = enhancedJpeg?.copyOf()
         handler.post {
             if (!finishing && !failed) {
                 try {
-                    encodeVideoFrame(originalCopy, enhancedCopy)
+                    encodeVideoFrame(originalCopy, enhancedCopy, captureTimestampMs)
                 } catch (error: Exception) {
                     fail("動画エンコードに失敗: " + error.javaClass.simpleName)
                 } finally {
@@ -223,7 +225,7 @@ internal class DelayedMp4Recorder(
         }, "NightDelayAudioCapture").also { it.start() }
     }
 
-    private fun encodeVideoFrame(originalJpeg: ByteArray, enhancedJpeg: ByteArray?) {
+    private fun encodeVideoFrame(originalJpeg: ByteArray, enhancedJpeg: ByteArray?, captureTimestampMs: Long) {
         val codec = videoCodec ?: return
         val selected = when (mode) {
             RecordingMode.ORIGINAL -> originalJpeg
@@ -257,9 +259,14 @@ internal class DelayedMp4Recorder(
                 } finally {
                     image.close()
                 }
-                val pts = (frameNumber * 1_000_000L / fps.coerceIn(15, 30)).coerceAtLeast(lastVideoPtsUs + 1)
+                val pts = (captureTimestampMs - recordingStartTimestampMs) * 1_000L
+                if (pts <= lastVideoPtsUs) {
+                    codec.queueInputBuffer(inputIndex, 0, 0, maxOf(0L, lastVideoPtsUs), 0)
+                    return
+                }
                 lastVideoPtsUs = pts
-                codec.queueInputBuffer(inputIndex, 0, VIDEO_WIDTH * VIDEO_HEIGHT * 3 / 2, pts, 0)
+                val inputSize = image.planes.sumOf { it.buffer.capacity() }
+                codec.queueInputBuffer(inputIndex, 0, inputSize, pts, 0)
                 frameNumber++
                 drainCodec(codec, isVideo = true)
             } finally {
@@ -469,10 +476,10 @@ internal class DelayedMp4Recorder(
                     audio.queueInputBuffer(index, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                 }
             }
-            repeat(120) {
+            for (attempt in 0 until 120) {
                 if (videoCodec != null && !videoEos) drainCodec(videoCodec!!, true)
                 if (audioEnabled && audioCodec != null && !audioEos) drainCodec(audioCodec!!, false)
-                if (videoEos && (!audioEnabled || audioEos)) return@repeat
+                if (videoEos && (!audioEnabled || audioEos)) break
                 Thread.sleep(5)
             }
 
