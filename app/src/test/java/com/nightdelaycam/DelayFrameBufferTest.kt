@@ -44,6 +44,17 @@ class DelayFrameBufferTest {
     }
 
     @Test
+    fun countsPreEnhancedFrameBytesImmediately() {
+        val buffer = DelayFrameBuffer(maxBytes = 100L)
+        val original = byteArrayOf(1, 2, 3)
+        val brightened = byteArrayOf(4, 5, 6, 7)
+        assertTrue(
+            buffer.add(DelayFrameBuffer.Frame(100L, original, brightened))
+        )
+        assertEquals(7L, buffer.bytesInUse())
+    }
+
+    @Test
     fun storesEnhancedFrameWithoutLosingOriginal() {
         val buffer = DelayFrameBuffer(maxBytes = 100L)
         val original = byteArrayOf(1, 2)
