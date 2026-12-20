@@ -74,7 +74,7 @@ class MainActivity : android.app.Activity() {
     private var manualExposure = false
     private var manualIso = 400
     private var manualExposureNs = 8_000_000L
-    private var targetFps = 15
+    private var targetFps = 30
     private var delaySeconds = 5
     @Volatile private var aiStrength = DEFAULT_AI_STRENGTH
 
@@ -120,7 +120,7 @@ class MainActivity : android.app.Activity() {
         override fun run() {
             if (!activityResumed) return
             val now = SystemClock.elapsedRealtime()
-            val delta = if (lastTickMs == 0L) 40L else (now - lastTickMs).coerceIn(15L, 120L)
+            val delta = if (lastTickMs == 0L) 16L else (now - lastTickMs).coerceIn(8L, 50L)
             lastTickMs = now
             if (cameraWanted) {
                 val liveTarget = now - delaySeconds * 1_000L
@@ -138,8 +138,8 @@ class MainActivity : android.app.Activity() {
                 if (frame != null) {
                     // Never alternate between AI-enhanced and raw frames. When AI is enabled,
                     // hold the last processed image until the next enhanced frame is ready.
-                    val bytes = frame.enhancedJpeg
-                    if (bytes != null &&
+                    val bytes = frame.enhancedJpeg ?: frame.originalJpeg
+                    if (
                         (frame.timestampMs != lastDisplayedTimestamp || bytes !== lastDisplayedBytes)
                     ) {
                         lastDisplayedTimestamp = frame.timestampMs
@@ -205,7 +205,7 @@ class MainActivity : android.app.Activity() {
                         if (playbackPlaying) "  •  再生中" else "  •  一時停止"
                 }
             }
-            if (activityResumed) mainHandler.postDelayed(this, 40L)
+            if (activityResumed) mainHandler.postDelayed(this, 16L)
         }
     }
 
@@ -409,7 +409,7 @@ class MainActivity : android.app.Activity() {
                 android.R.layout.simple_spinner_dropdown_item,
                 fpsOptions.map { it.toString() + " FPS目標" }
             )
-            setSelection(0)
+            setSelection(fpsOptions.lastIndex)
             onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
                     targetFps = fpsOptions[position]
