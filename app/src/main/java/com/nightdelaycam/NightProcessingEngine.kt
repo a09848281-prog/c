@@ -196,9 +196,12 @@ internal object NightImageFilters {
         val scaled = Bitmap.createScaledBitmap(source, source.width, source.height, true)
         val pixels = IntArray(scaled.width * scaled.height)
         scaled.getPixels(pixels, 0, scaled.width, 0, 0, scaled.width, scaled.height)
-        val mean = pixels.averageOf { color ->
-            (Color.red(color) * 0.299 + Color.green(color) * 0.587 + Color.blue(color) * 0.114)
+        var totalLuma = 0.0
+        for (color in pixels) {
+            totalLuma += Color.red(color) * 0.299 +
+                Color.green(color) * 0.587 + Color.blue(color) * 0.114
         }
+        val mean = totalLuma / max(1, pixels.size)
         val gamma = when {
             mean < 35.0 -> 0.62
             mean < 65.0 -> 0.72
