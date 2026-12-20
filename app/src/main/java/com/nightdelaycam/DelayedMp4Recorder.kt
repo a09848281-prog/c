@@ -71,6 +71,8 @@ internal class DelayedMp4Recorder(
     @Volatile private var failed = false
     @Volatile private var finishing = false
     private val pendingSamples = ArrayDeque<EncodedSample>()
+    private val audioChunks = ArrayDeque<AudioChunk>()
+    private var audioStartOffsetUs = 0L
     private var audioEnabled = includeAudio
 
     private data class EncodedSample(
@@ -79,6 +81,8 @@ internal class DelayedMp4Recorder(
         val ptsUs: Long,
         val flags: Int
     )
+
+    private data class AudioChunk(val pcm: ByteArray, val ptsUs: Long)
 
     init {
         handler.post { startInternal() }
@@ -206,6 +210,8 @@ internal class DelayedMp4Recorder(
         }
         audioRecord = recorder
         recorder.startRecording()
+        audioStartOffsetUs =
+            (SystemClock.elapsedRealtime() - recordingStartTimestampMs) * 1_000L
         audioActive.set(true)
         audioThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
@@ -217,15 +223,16 @@ internal class DelayedMp4Recorder(
                     -1
                 }
                 if (read > 0) {
+                    val ptsUs = audioStartOffsetUs +
+                        audioSampleFrames * 1_000_000L / AUDIO_SAMPLE_RATE
+                    audioSampleFrames += read / 2
                     if (queuedAudioChunks.incrementAndGet() <= MAX_QUEUED_AUDIO_CHUNKS) {
                         val copy = pcm.copyOf(read)
+                        synchronized(audioChunks) {
+                            audioChunks.addLast(AudioChunk(copy, ptsUs))
+                        }
                         handler.post {
-                            try {
-                                if (audioActive.get() || !finishing) encodeAudioChunk(copy)
-                            } finally {
-                                copy.fill(0)
-                                queuedAudioChunks.decrementAndGet()
-                            }
+                            if (!finishing && !failed) drainPendingAudioChunks()
                         }
                     } else {
                         queuedAudioChunks.decrementAndGet()
@@ -364,7 +371,21 @@ internal class DelayedMp4Recorder(
         }
     }
 
-    private fun encodeAudioChunk(pcm: ByteArray) {
+    private fun drainPendingAudioChunks() {
+        while (true) {
+            val chunk = synchronized(audioChunks) {
+                if (audioChunks.isEmpty()) null else audioChunks.removeFirst()
+            } ?: return
+            try {
+                encodeAudioChunk(chunk.pcm, chunk.ptsUs)
+            } finally {
+                chunk.pcm.fill(0)
+                queuedAudioChunks.decrementAndGet()
+            }
+        }
+    }
+
+    private fun encodeAudioChunk(pcm: ByteArray, ptsUs: Long) {
         val codec = audioCodec ?: return
         val inputIndex = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
         if (inputIndex >= 0) {
@@ -373,12 +394,9 @@ internal class DelayedMp4Recorder(
                 input.clear()
                 val size = minOf(pcm.size, input.remaining())
                 input.put(pcm, 0, size)
-                val frames = size / 2
-                val pts = audioSampleFrames * 1_000_000L / AUDIO_SAMPLE_RATE
-                audioSampleFrames += frames
-                codec.queueInputBuffer(inputIndex, 0, size, pts, 0)
+                codec.queueInputBuffer(inputIndex, 0, size, ptsUs, 0)
             } else {
-                codec.queueInputBuffer(inputIndex, 0, 0, 0, 0)
+                codec.queueInputBuffer(inputIndex, 0, 0, ptsUs, 0)
             }
         }
         drainCodec(codec, isVideo = false)
@@ -460,6 +478,7 @@ internal class DelayedMp4Recorder(
             try { audioThread?.join(500) } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
+            drainPendingAudioChunks()
 
             val video = videoCodec
             if (video != null && !videoEos) {
@@ -474,7 +493,8 @@ internal class DelayedMp4Recorder(
             if (audioEnabled && audio != null && !audioEos) {
                 val index = audio.dequeueInputBuffer(INPUT_TIMEOUT_US)
                 if (index >= 0) {
-                    val pts = audioSampleFrames * 1_000_000L / AUDIO_SAMPLE_RATE
+                    val pts = audioStartOffsetUs +
+                        audioSampleFrames * 1_000_000L / AUDIO_SAMPLE_RATE
                     audio.queueInputBuffer(index, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                 }
             }
@@ -557,6 +577,12 @@ internal class DelayedMp4Recorder(
         }
         outputUri = null
         pendingSamples.clear()
+        synchronized(audioChunks) {
+            while (audioChunks.isNotEmpty()) {
+                audioChunks.removeFirst().pcm.fill(0)
+            }
+        }
+        queuedAudioChunks.set(0)
     }
 
     private fun outputName(): String = when (mode) {
