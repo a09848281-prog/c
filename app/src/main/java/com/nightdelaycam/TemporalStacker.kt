@@ -40,12 +40,14 @@ internal object TemporalStacker {
     fun stack(jpegs: List<ByteArray>): Bitmap? {
         if (jpegs.isEmpty()) return null
         val thumbnails = ArrayList<Bitmap>(jpegs.size)
+        val sourceIndices = ArrayList<Int>(jpegs.size)
         try {
-            for (bytes in jpegs) {
+            for ((sourceIndex, bytes) in jpegs.withIndex()) {
                 val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: continue
                 val scaled = Bitmap.createScaledBitmap(decoded, ALIGN_WIDTH, ALIGN_HEIGHT, true)
                 if (scaled !== decoded) decoded.recycle()
                 thumbnails.add(scaled)
+                sourceIndices.add(sourceIndex)
             }
             if (thumbnails.isEmpty()) return null
 
@@ -62,7 +64,7 @@ internal object TemporalStacker {
 
             // Decode the final frame at its original dimensions. This avoids the previous
             // 320x180 bottleneck and keeps fine details for later AI enhancement and MP4.
-            val referenceBytes = jpegs.last()
+            val referenceBytes = jpegs[sourceIndices.last()]
             val referenceBitmap = BitmapFactory.decodeByteArray(
                 referenceBytes, 0, referenceBytes.size
             ) ?: return null
@@ -75,7 +77,7 @@ internal object TemporalStacker {
                 val counts = ByteArray(output.size) { 1 }
 
                 for (frameIndex in shifts.indices) {
-                    val sourceBytes = jpegs[frameIndex]
+                    val sourceBytes = jpegs[sourceIndices[frameIndex]]
                     val decoded = BitmapFactory.decodeByteArray(sourceBytes, 0, sourceBytes.size)
                         ?: continue
                     val alignedBitmap = if (decoded.width == width && decoded.height == height) {
