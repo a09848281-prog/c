@@ -45,7 +45,7 @@ internal class NightProcessingEngine(
         if (frameCounter % everyNFrames != 0) return
         if (!busy.compareAndSet(false, true)) return
 
-        handler.post {
+        val posted = handler.post {
             val started = SystemClock.elapsedRealtime()
             try {
                 val latest = buffer.recentOriginals(timestampMs, 12)
@@ -67,12 +67,16 @@ internal class NightProcessingEngine(
                     denoised.recycle()
                 }
 
-                val output = java.io.ByteArrayOutputStream()
-                enhanced.compress(Bitmap.CompressFormat.JPEG, 84, output)
-                enhanced.recycle()
+                val encoded = try {
+                    val output = java.io.ByteArrayOutputStream()
+                    enhanced.compress(Bitmap.CompressFormat.JPEG, 84, output)
+                    output.toByteArray()
+                } finally {
+                    enhanced.recycle()
+                }
                 buffer.setEnhanced(
                     timestampMs,
-                    output.toByteArray(),
+                    encoded,
                     nowMs = SystemClock.elapsedRealtime()
                 )
 
@@ -89,11 +93,13 @@ internal class NightProcessingEngine(
                 everyNFrames = 16
                 onStatus("メモリ負荷を検出。AI処理頻度を低下しました")
             } catch (error: Exception) {
+                everyNFrames = 12
                 onStatus("暗所処理エラー: " + error.javaClass.simpleName)
             } finally {
                 busy.set(false)
             }
         }
+        if (!posted) busy.set(false)
     }
 
     fun close() {
