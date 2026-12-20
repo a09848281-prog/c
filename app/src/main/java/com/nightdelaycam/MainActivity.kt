@@ -686,7 +686,11 @@ class MainActivity : android.app.Activity() {
 
                     // Copy YUV planes quickly, then move the expensive JPEG compression off
                     // the Camera2 callback thread. Bound pending copies to prevent OOM.
-                    if (!cameraWanted || queuedConversionFrames.incrementAndGet() > MAX_PENDING_CONVERSIONS) {
+                    if (!cameraWanted) {
+                        nv21.fill(0)
+                        return@setOnImageAvailableListener
+                    }
+                    if (queuedConversionFrames.incrementAndGet() > MAX_PENDING_CONVERSIONS) {
                         queuedConversionFrames.decrementAndGet()
                         nv21.fill(0)
                         return@setOnImageAvailableListener
