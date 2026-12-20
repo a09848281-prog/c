@@ -11,7 +11,6 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import org.tensorflow.lite.Interpreter
 import org.tensorflow.lite.DataType
-import org.tensorflow.lite.gpu.GpuDelegate
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -42,11 +41,14 @@ internal class NightProcessingEngine(
     private var denoiser: NafNetDenoiser? = null
     private var denoiserAttempted = false
     private var enhancer: ZeroDceEnhancer? = null
+    private var enhancerAttempted = false
     @Volatile private var closed = false
 
     fun onCapturedFrame(timestampMs: Long, strength: Int) {
         if (closed) return
         frameCounter++
+        // Allow Camera2 to finish opening and populate its frame ring before AI setup.
+        if (frameCounter < 32) return
         if (frameCounter % everyNFrames != 0) return
         if (!busy.compareAndSet(false, true)) return
 
@@ -59,15 +61,23 @@ internal class NightProcessingEngine(
                         NafNetDenoiser(appContext).also {
                             onStatus("AIノイズ除去モデル NAFNet GPU 準備完了")
                         }
-                    } catch (error: Exception) {
-                        onStatus("NAFNet GPUを利用できないため時間方向ノイズ低減を使用: " +
+                    } catch (error: Throwable) {
+                        onStatus("NAFNet CPUモデルを利用できないため時間方向ノイズ低減を使用: " +
                             error.javaClass.simpleName)
                         null
                     }
                 }
-                if (enhancer == null) {
-                    enhancer = ZeroDceEnhancer(appContext)
-                    onStatus("Zero-DCE AI実行: " + enhancer!!.backendLabel)
+                if (!enhancerAttempted) {
+                    enhancerAttempted = true
+                    enhancer = try {
+                        ZeroDceEnhancer(appContext).also {
+                            onStatus("Zero-DCE AI実行: " + it.backendLabel)
+                        }
+                    } catch (error: Throwable) {
+                        onStatus("Zero-DCEモデルを利用できないため安全な明るさ補正を使用: " +
+                            error.javaClass.simpleName)
+                        null
+                    }
                 }
 
                 val recent = buffer.recentOriginals(timestampMs, 8)
@@ -78,7 +88,7 @@ internal class NightProcessingEngine(
 
                 val denoised = try {
                     denoiser?.denoise(fused) ?: fused.copy(Bitmap.Config.ARGB_8888, false)
-                } catch (error: Exception) {
+                } catch (error: Throwable) {
                     onStatus("NAFNet処理をスキップ: " + error.javaClass.simpleName)
                     fused.copy(Bitmap.Config.ARGB_8888, false)
                 } finally {
@@ -86,7 +96,8 @@ internal class NightProcessingEngine(
                 }
 
                 val neuralEnhanced = try {
-                    enhancer!!.enhance(denoised, strength.coerceIn(0, 100))
+                    enhancer?.enhance(denoised, strength.coerceIn(0, 100))
+                        ?: denoised.copy(Bitmap.Config.ARGB_8888, false)
                 } finally {
                     denoised.recycle()
                 }
@@ -114,13 +125,13 @@ internal class NightProcessingEngine(
                     elapsed > 180L -> 4
                     else -> 3
                 }
-                val noiseStage = if (denoiser != null) "NAFNet GPU" else "Temporal/ISP"
+                val noiseStage = if (denoiser != null) "NAFNet CPU" else "Temporal/ISP"
                 onStatus("暗所AI: " + noiseStage + " + Zero-DCE " +
                     strength.coerceIn(0, 100) + "% / " + elapsed + "ms / " + count + "枚融合")
             } catch (_: OutOfMemoryError) {
                 everyNFrames = 16
                 onStatus("AIメモリ負荷を検出。AI処理頻度を低下しました")
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
                 everyNFrames = 12
                 onStatus("暗所AIエラー: " + error.javaClass.simpleName)
             } finally {
@@ -145,11 +156,10 @@ internal class NightProcessingEngine(
 /**
  * NAFNet-SIDD-width32 real-image denoiser.
  * The published model expects NCHW [1,3,256,256] RGB values in [0,1].
- * Its FP16 graph is intended for GPU execution; CPU fallback is deliberately
- * omitted because reference CPU execution is prohibitively slow.
+ * It is run on the TensorFlow Lite CPU backend for stability across Android GPU drivers.
+ * Model setup occurs only after the camera has started, on the dedicated AI worker.
  */
 internal class NafNetDenoiser(context: Context) : AutoCloseable {
-    private val gpuDelegate: GpuDelegate
     private val interpreter: Interpreter
     private val input = ByteBuffer.allocateDirect(TENSOR_BYTES).order(ByteOrder.nativeOrder())
     private val output = ByteBuffer.allocateDirect(TENSOR_BYTES).order(ByteOrder.nativeOrder())
@@ -160,15 +170,7 @@ internal class NafNetDenoiser(context: Context) : AutoCloseable {
         model.put(bytes)
         model.rewind()
 
-        val delegate = GpuDelegate()
-        val created = try {
-            Interpreter(model, Interpreter.Options().addDelegate(delegate).setNumThreads(2))
-        } catch (error: Throwable) {
-            delegate.close()
-            throw error
-        }
-        interpreter = created
-        gpuDelegate = delegate
+        interpreter = Interpreter(model, Interpreter.Options().setNumThreads(2))
 
         require(interpreter.getInputTensor(0).shape().contentEquals(intArrayOf(1, 3, SIZE, SIZE))) {
             "NAFNet input tensor must be [1,3,256,256]"
@@ -258,7 +260,6 @@ internal class NafNetDenoiser(context: Context) : AutoCloseable {
 
     override fun close() {
         interpreter.close()
-        gpuDelegate.close()
     }
 
     companion object {
@@ -273,7 +274,6 @@ internal class NafNetDenoiser(context: Context) : AutoCloseable {
 
 internal class ZeroDceEnhancer(context: Context) : AutoCloseable {
     private val interpreter: Interpreter
-    private var gpuDelegate: GpuDelegate? = null
     private val input = ByteBuffer.allocateDirect(MODEL_BYTES).order(ByteOrder.nativeOrder())
     private val output = ByteBuffer.allocateDirect(MODEL_BYTES).order(ByteOrder.nativeOrder())
     val backendLabel: String
@@ -284,25 +284,11 @@ internal class ZeroDceEnhancer(context: Context) : AutoCloseable {
         model.put(bytes)
         model.rewind()
 
-        val delegate = try { GpuDelegate() } catch (_: Throwable) { null }
-        val gpuInterpreter = if (delegate != null) {
-            try {
-                Interpreter(model, Interpreter.Options().addDelegate(delegate).setNumThreads(2))
-            } catch (_: Throwable) {
-                try { delegate.close() } catch (_: Throwable) { }
-                model.rewind()
-                null
-            }
-        } else null
-
-        if (gpuInterpreter != null) {
-            interpreter = gpuInterpreter
-            gpuDelegate = delegate
-            backendLabel = "GPU"
-        } else {
-            interpreter = Interpreter(model, Interpreter.Options().setNumThreads(2))
-            backendLabel = "CPU fallback"
-        }
+        // Avoid native GPU delegate initialization here: several mid-range Android
+        // drivers terminate the whole process instead of returning a recoverable error.
+        // XNNPACK/CPU keeps the camera path independent from vendor GPU drivers.
+        interpreter = Interpreter(model, Interpreter.Options().setNumThreads(2))
+        backendLabel = "CPU 安定モード"
 
         require(interpreter.getInputTensor(0).shape().contentEquals(intArrayOf(1, SIZE, SIZE, 3))) {
             "Zero-DCE input tensor shape mismatch"
@@ -415,8 +401,6 @@ internal class ZeroDceEnhancer(context: Context) : AutoCloseable {
 
     override fun close() {
         interpreter.close()
-        try { gpuDelegate?.close() } catch (_: Exception) { }
-        gpuDelegate = null
     }
 
     companion object {
