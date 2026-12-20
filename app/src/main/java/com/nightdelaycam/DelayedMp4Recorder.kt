@@ -478,7 +478,11 @@ internal class DelayedMp4Recorder(
 
     private fun finishInternal() {
         if (failed) {
-            releaseEverything(deleteOutput = true)
+            try {
+                releaseEverything(deleteOutput = true)
+            } finally {
+                worker.quitSafely()
+            }
             return
         }
         try {
