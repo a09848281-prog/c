@@ -1075,7 +1075,6 @@ class MainActivity : android.app.Activity() {
         private const val REQUEST_AUDIO_PERMISSION = 411
         private const val JPEG_QUALITY = 52
         private const val DEFAULT_AI_STRENGTH = 75
-        private const val MINIMUM_LIVE_DELAY_MS = 5_000L
         private const val MAX_MANUAL_EXPOSURE_NS = 100_000_000L
     }
 }
