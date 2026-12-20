@@ -90,8 +90,8 @@ internal object TemporalStacker {
                     try {
                         val candidate = IntArray(width * height)
                         alignedBitmap.getPixels(candidate, 0, width, 0, 0, width, height)
-                        val dx = shifts[frameIndex].first * width / ALIGN_WIDTH
-                        val dy = shifts[frameIndex].second * height / ALIGN_HEIGHT
+                        val dx = shifts[frameIndex].first * width / alignWidth
+                        val dy = shifts[frameIndex].second * height / alignHeight
 
                         for (y in 0 until height) {
                             val sourceY = y + dy
