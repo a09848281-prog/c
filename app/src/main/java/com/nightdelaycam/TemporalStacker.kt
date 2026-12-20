@@ -27,12 +27,11 @@ internal object TemporalStacker {
                 0.114 * android.graphics.Color.blue(color)).toInt()
         }
         val mean = total.toFloat() / pixels.size
+        // Short bursts keep temporal denoising useful without leaving visible trails.
         return when {
-            mean < 28f -> 12
-            mean < 48f -> 10
-            mean < 72f -> 8
-            mean < 105f -> 6
-            else -> 4
+            mean < 36f -> 4
+            mean < 78f -> 3
+            else -> 2
         }
     }
 
@@ -128,10 +127,10 @@ internal object TemporalStacker {
                                 val incoming = candidate[source]
 
                                 // Reject moving/occluded pixels rather than blending ghost trails.
-                                if (abs(luma(incoming) - luma(reference[target])) <= 34) {
-                                    val count = counts[target].toInt().coerceIn(1, 12)
+                                if (abs(luma(incoming) - luma(reference[target])) <= 20) {
+                                    val count = counts[target].toInt().coerceIn(1, 4)
                                     output[target] = average(output[target], incoming, count)
-                                    counts[target] = min(count + 1, 12).toByte()
+                                    counts[target] = min(count + 1, 4).toByte()
                                 }
                             }
                         }
