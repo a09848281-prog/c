@@ -229,18 +229,14 @@ internal class DelayedMp4Recorder(
         val codec = videoCodec ?: return
         val pts = (captureTimestampMs - recordingStartTimestampMs) * 1_000L
         if (pts <= lastVideoPtsUs) return
-        val selected = when (mode) {
-            RecordingMode.ORIGINAL -> originalJpeg
-            RecordingMode.ENHANCED -> enhancedJpeg ?: originalJpeg
+        val bitmap = when (mode) {
+            RecordingMode.ORIGINAL -> BitmapFactory.decodeByteArray(originalJpeg, 0, originalJpeg.size)
+            RecordingMode.ENHANCED -> {
+                val bytes = enhancedJpeg ?: originalJpeg
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            }
             RecordingMode.BOTH -> composeComparison(originalJpeg, enhancedJpeg ?: originalJpeg)
-        }
-        val bitmap = try {
-            if (mode == RecordingMode.BOTH) selected as Bitmap
-            else BitmapFactory.decodeByteArray(selected, 0, selected.size)
-                ?: throw IllegalStateException("JPEGデコードに失敗")
-        } catch (error: Exception) {
-            throw error
-        }
+        } ?: throw IllegalStateException("JPEGデコードに失敗")
 
         try {
             val scaled = if (bitmap.width == VIDEO_WIDTH && bitmap.height == VIDEO_HEIGHT) {
@@ -271,9 +267,6 @@ internal class DelayedMp4Recorder(
             }
         } finally {
             bitmap.recycle()
-            if (mode == RecordingMode.BOTH && selected is Bitmap && selected !== bitmap) {
-                selected.recycle()
-            }
         }
     }
 
@@ -461,7 +454,7 @@ internal class DelayedMp4Recorder(
                 val index = video.dequeueInputBuffer(INPUT_TIMEOUT_US)
                 if (index >= 0) {
                     video.queueInputBuffer(index, 0, 0,
-                        (frameNumber * 1_000_000L / fps.coerceIn(15, 30)),
+                        (lastVideoPtsUs + 1L).coerceAtLeast(0L),
                         MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                 }
             }
