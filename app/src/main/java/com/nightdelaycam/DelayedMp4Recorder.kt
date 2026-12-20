@@ -90,7 +90,7 @@ internal class DelayedMp4Recorder(
 
     fun enqueueFrame(originalJpeg: ByteArray, enhancedJpeg: ByteArray?, captureTimestampMs: Long) {
         if (finishing || failed || captureTimestampMs < recordingStartTimestampMs) return
-        if (mode != RecordingMode.ORIGINAL && enhancedJpeg == null) return
+        // AI enhancement is asynchronous; keep every captured frame so video motion never freezes.
         // A slow codec must never create an unbounded queue of copied camera frames.
         if (queuedVideoFrames.incrementAndGet() > MAX_QUEUED_VIDEO_FRAMES) {
             queuedVideoFrames.decrementAndGet()
