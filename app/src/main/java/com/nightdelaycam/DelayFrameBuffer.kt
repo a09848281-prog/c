@@ -29,7 +29,7 @@ internal class DelayFrameBuffer(
         val last = frames.peekLast()
         if (last != null && frame.timestampMs <= last.timestampMs) return false
         frames.addLast(frame)
-        bytesInUse += frame.originalJpeg.size
+        bytesInUse += frame.originalJpeg.size + (frame.enhancedJpeg?.size ?: 0)
         prune(nowMs)
         return frames.peekLast() === frame
     }
