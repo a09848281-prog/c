@@ -72,9 +72,17 @@ class MainActivity : android.app.Activity() {
     private var sensitivityRange: Range<Int>? = null
     private var exposureRange: Range<Long>? = null
     private var manualExposure = false
-    private var manualIso = 400
-    private var manualExposureNs = 8_000_000L
-    private var targetFps = 30
+    private var manualIso = 800
+    private var manualExposureNs = 100_000_000L
+    private var targetFps = 15
+    private var maxFrameDurationNs = 250_000_000L
+    private var aeCompensationRange: Range<Int>? = null
+    private var aeCompensationStep = 0.0f
+    private var aeCompensation = 0
+    private var nightSceneSupported = false
+    private var highQualityNoiseReduction = false
+    private var selectedAwbMode = CaptureRequest.CONTROL_AWB_MODE_AUTO
+    private var awbModes = listOf("自動" to CaptureRequest.CONTROL_AWB_MODE_AUTO)
     private var delaySeconds = 5
     @Volatile private var aiStrength = DEFAULT_AI_STRENGTH
 
@@ -107,6 +115,9 @@ class MainActivity : android.app.Activity() {
     private lateinit var aiSeek: SeekBar
     private lateinit var isoSeek: SeekBar
     private lateinit var exposureSeek: SeekBar
+    private lateinit var evText: TextView
+    private lateinit var evSeek: SeekBar
+    private lateinit var whiteBalanceSpinner: Spinner
     private lateinit var startButton: Button
     private lateinit var torchButton: Button
     private lateinit var manualButton: Button
@@ -114,7 +125,14 @@ class MainActivity : android.app.Activity() {
     private lateinit var recordButton: Button
     private lateinit var audioCheck: CheckBox
 
-    private val fpsOptions = listOf(15, 20, 24, 30)
+    private val fpsOptions = listOf(8, 10, 15, 20, 24, 30)
+    private val awbCandidates = listOf(
+        "自動" to CaptureRequest.CONTROL_AWB_MODE_AUTO,
+        "太陽光" to CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT,
+        "曇り" to CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT,
+        "蛍光灯" to CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT,
+        "白熱灯" to CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT
+    )
 
     private val playbackTicker = object : Runnable {
         override fun run() {
@@ -409,7 +427,7 @@ class MainActivity : android.app.Activity() {
                 android.R.layout.simple_spinner_dropdown_item,
                 fpsOptions.map { it.toString() + " FPS目標" }
             )
-            setSelection(fpsOptions.lastIndex)
+            setSelection(fpsOptions.indexOf(targetFps).coerceAtLeast(0))
             onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
                     targetFps = fpsOptions[position]
@@ -441,7 +459,7 @@ class MainActivity : android.app.Activity() {
         root.addView(exposureText)
         isoSeek = SeekBar(this).apply {
             max = 1_000
-            progress = 250
+            progress = 500
             isEnabled = false
             setOnSeekBarChangeListener(simpleSeekListener { progress ->
                 val range = sensitivityRange ?: return@simpleSeekListener
@@ -464,6 +482,40 @@ class MainActivity : android.app.Activity() {
             })
         }
         root.addView(exposureSeek)
+
+        evText = label("自動露出 EV補正  +2.0", 12f, false)
+        root.addView(evText)
+        evSeek = SeekBar(this).apply {
+            max = 0
+            isEnabled = false
+            setOnSeekBarChangeListener(simpleSeekListener { progress ->
+                val range = aeCompensationRange ?: return@simpleSeekListener
+                if (!manualExposure) {
+                    aeCompensation = (range.lower + progress).coerceIn(range.lower, range.upper)
+                    updateEvLabel()
+                    updateRepeatingRequest()
+                }
+            })
+        }
+        root.addView(evSeek)
+
+        root.addView(label("ホワイトバランス", 12f, false))
+        whiteBalanceSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                awbModes.map { it.first }
+            )
+            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    selectedAwbMode = awbModes.getOrNull(position)?.second
+                        ?: CaptureRequest.CONTROL_AWB_MODE_AUTO
+                    updateRepeatingRequest()
+                }
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+            }
+        }
+        root.addView(whiteBalanceSpinner)
 
         section(root, "MP4録画")
         recordModeSpinner = Spinner(this).apply {
