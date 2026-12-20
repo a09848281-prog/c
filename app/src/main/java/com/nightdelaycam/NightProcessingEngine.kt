@@ -195,8 +195,6 @@ internal class ZeroDceEnhancer(context: Context) : AutoCloseable {
         val sourceSmall = Bitmap.createScaledBitmap(source, contentWidth, contentHeight, true)
         val modelLarge = Bitmap.createScaledBitmap(modelSmall, source.width, source.height, true)
         val sourceLowLarge = Bitmap.createScaledBitmap(sourceSmall, source.width, source.height, true)
-        modelSmall.recycle()
-        if (sourceSmall !== source) sourceSmall.recycle()
 
         val pixelCount = source.width * source.height
         val originalPixels = IntArray(pixelCount)
@@ -205,8 +203,10 @@ internal class ZeroDceEnhancer(context: Context) : AutoCloseable {
         source.getPixels(originalPixels, 0, source.width, 0, 0, source.width, source.height)
         modelLarge.getPixels(modelPixelsLarge, 0, source.width, 0, 0, source.width, source.height)
         sourceLowLarge.getPixels(sourceLowPixels, 0, source.width, 0, 0, source.width, source.height)
+        if (modelLarge !== modelSmall) modelSmall.recycle()
         modelLarge.recycle()
-        sourceLowLarge.recycle()
+        if (sourceLowLarge !== source) sourceLowLarge.recycle()
+        if (sourceSmall !== source && sourceSmall !== sourceLowLarge) sourceSmall.recycle()
 
         val result = IntArray(pixelCount)
         val blend = strength.coerceIn(0, 100) / 100f
