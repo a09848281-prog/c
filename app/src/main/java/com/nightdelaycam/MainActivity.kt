@@ -58,10 +58,10 @@ class MainActivity : android.app.Activity() {
     private var selectedCameraId: String? = null
     private var selectedSize = Size(1280, 720)
 
-    private var cameraWanted = false
-    private var activityResumed = false
-    private var cameraOpening = false
-    private var cameraTimestampRealtime = false
+    @Volatile private var cameraWanted = false
+    @Volatile private var activityResumed = false
+    @Volatile private var cameraOpening = false
+    @Volatile private var cameraTimestampRealtime = false
     private var torchEnabled = false
     private var flashAvailable = false
     private var manualExposureSupported = false
@@ -72,7 +72,7 @@ class MainActivity : android.app.Activity() {
     private var manualExposureNs = 8_000_000L
     private var targetFps = 15
     private var delaySeconds = 5
-    private var aiStrength = DEFAULT_AI_STRENGTH
+    @Volatile private var aiStrength = DEFAULT_AI_STRENGTH
 
     private var playbackPlaying = true
     private var playbackCursorMs: Long? = null
@@ -202,17 +202,20 @@ class MainActivity : android.app.Activity() {
         nightProcessor = NightProcessingEngine(this, frameBuffer) { message ->
             runOnUiThread { processingText.text = message }
         }
-        mainHandler.post(playbackTicker)
     }
 
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        mainHandler.removeCallbacks(playbackTicker)
+        mainHandler.post(playbackTicker)
         if (cameraWanted && hasCameraPermission()) openCamera()
     }
 
     override fun onPause() {
         activityResumed = false
+        mainHandler.removeCallbacks(playbackTicker)
+        lastTickMs = 0L
         stopCapture(clearBuffer = false)
         stopRecording()
         super.onPause()
