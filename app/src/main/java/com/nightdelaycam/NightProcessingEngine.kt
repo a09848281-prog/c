@@ -40,6 +40,7 @@ internal class NightProcessingEngine(
     private var frameCounter = 0
     @Volatile private var everyNFrames = 3
     private var denoiser: NafNetDenoiser? = null
+    private var denoiserAttempted = false
     private var enhancer: ZeroDceEnhancer? = null
     @Volatile private var closed = false
 
@@ -52,7 +53,8 @@ internal class NightProcessingEngine(
         val posted = handler.post {
             val started = SystemClock.elapsedRealtime()
             try {
-                if (denoiser == null) {
+                if (!denoiserAttempted) {
+                    denoiserAttempted = true
                     denoiser = try {
                         NafNetDenoiser(appContext).also {
                             onStatus("AIノイズ除去モデル NAFNet GPU 準備完了")
