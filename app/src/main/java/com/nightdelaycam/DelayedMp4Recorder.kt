@@ -259,11 +259,7 @@ internal class DelayedMp4Recorder(
         } ?: throw IllegalStateException("JPEGデコードに失敗")
 
         try {
-            val scaled = if (bitmap.width == VIDEO_WIDTH && bitmap.height == VIDEO_HEIGHT) {
-                bitmap
-            } else {
-                Bitmap.createScaledBitmap(bitmap, VIDEO_WIDTH, VIDEO_HEIGHT, true)
-            }
+            val scaled = fitToVideoFrame(bitmap)
             try {
                 val inputIndex = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
                 if (inputIndex < 0) {
@@ -288,6 +284,18 @@ internal class DelayedMp4Recorder(
         } finally {
             bitmap.recycle()
         }
+    }
+
+    private fun fitToVideoFrame(source: Bitmap): Bitmap {
+        if (source.width == VIDEO_WIDTH && source.height == VIDEO_HEIGHT) return source
+        val output = Bitmap.createBitmap(VIDEO_WIDTH, VIDEO_HEIGHT, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        canvas.drawColor(Color.BLACK)
+        val destination = fitRect(
+            source.width, source.height, 0, 0, VIDEO_WIDTH, VIDEO_HEIGHT
+        )
+        canvas.drawBitmap(source, null, destination, Paint(Paint.FILTER_BITMAP_FLAG))
+        return output
     }
 
     private fun composeComparison(originalJpeg: ByteArray, enhancedJpeg: ByteArray): Bitmap {
