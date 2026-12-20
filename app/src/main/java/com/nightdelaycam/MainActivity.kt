@@ -692,7 +692,41 @@ class MainActivity : android.app.Activity() {
             manualExposureSupported =
                 capabilities.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) &&
                     sensitivityRange != null && exposureRange != null
+            maxFrameDurationNs = characteristics.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION)
+                ?: MAX_MANUAL_EXPOSURE_NS
+            manualExposureNs = min(manualExposureNs, maxFrameDurationNs)
             manualExposure = false
+
+            aeCompensationRange = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            aeCompensationStep = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+                ?.toFloat() ?: 0.0f
+            aeCompensation = aeCompensationRange?.let { range ->
+                val twoEvSteps = if (aeCompensationStep > 0f) (2.0f / aeCompensationStep).toInt() else range.upper
+                twoEvSteps.coerceIn(range.lower, range.upper)
+            } ?: 0
+            evSeek.max = aeCompensationRange?.let { max(0, it.upper - it.lower) } ?: 0
+            evSeek.progress = aeCompensationRange?.let { aeCompensation - it.lower } ?: 0
+            evSeek.isEnabled = aeCompensationRange != null
+            updateEvLabel()
+
+            nightSceneSupported = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
+                ?.contains(CaptureRequest.CONTROL_SCENE_MODE_NIGHT) == true
+            highQualityNoiseReduction =
+                characteristics.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+                    ?.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) == true
+
+            val supportedAwb = characteristics.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)
+                ?.toSet().orEmpty()
+            awbModes = awbCandidates.filter { supportedAwb.contains(it.second) }
+                .ifEmpty { listOf("自動" to CaptureRequest.CONTROL_AWB_MODE_AUTO) }
+            selectedAwbMode = CaptureRequest.CONTROL_AWB_MODE_AUTO
+            whiteBalanceSpinner.adapter = ArrayAdapter(
+                this,
+                android.R.layout.simple_spinner_dropdown_item,
+                awbModes.map { it.first }
+            )
+            whiteBalanceSpinner.setSelection(0)
+
             manualButton.isEnabled = manualExposureSupported
             updateManualControls()
 
