@@ -65,10 +65,8 @@ internal class DelayFrameBuffer(
 
     @Synchronized
     fun recentOriginals(timestampMs: Long, count: Int): List<Frame> =
-        frames.asSequence()
-            .filter { it.timestampMs <= timestampMs }
+        frames.filter { it.timestampMs <= timestampMs }
             .takeLast(count.coerceIn(1, 12))
-            .toList()
 
     @Synchronized
     fun snapshot(): List<Frame> = frames.toList()
