@@ -40,7 +40,7 @@ This is a source-level review plus the GitHub Actions build/test result. It is n
 ## Remaining validation / limitations
 
 - **No Galaxy A22 5G device run was available in CI.** Camera stream combinations, torch, manual ISO/shutter, thermal throttling and sustained frame rate require an actual phone test.
-- The camera callback still performs YUV-to-JPEG conversion. This is simple and bounded, but may reduce capture FPS on the target phone; a hardware H.264 camera-surface ring buffer is the next performance improvement.
+- The Camera2 callback still copies YUV planes into an NV21 frame, but JPEG compression now runs on a separate bounded worker queue. That reduces callback blocking; the copy itself can still cost CPU on the target phone. A hardware H.264 camera-surface ring buffer is the next performance improvement.
 - The H.264 encoder's flexible YUV input and AAC microphone path vary by device. The build does not prove that the specific A22 hardware codec accepts every selected mode or that long recordings remain synchronized.
 - The 100 MB frame-buffer cap can shorten retained history on high-detail scenes. A full 30 seconds is not guaranteed at every selected FPS/resolution/scene.
 - The capture output orientation depends on sensor/display orientation and must be checked on-device. No front-camera or background-camera service is included.
