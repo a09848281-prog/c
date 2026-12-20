@@ -78,12 +78,12 @@ class DelayFrameBufferTest {
 
     @Test
     fun enhancedFrameUpdateMayEvictOldFramesToRespectMemoryCap() {
-        val buffer = DelayFrameBuffer(maxBytes = 5L, maxAgeMs = 10_000L)
+        val buffer = DelayFrameBuffer(maxBytes = 6L, maxAgeMs = 10_000L)
         buffer.add(DelayFrameBuffer.Frame(1L, ByteArray(2)))
         buffer.add(DelayFrameBuffer.Frame(2L, ByteArray(2)))
         assertTrue(buffer.setEnhanced(2L, ByteArray(4), nowMs = 2L))
         assertEquals(1, buffer.frameCount())
         assertNotNull(buffer.frameAtOrBefore(2L))
-        assertEquals(6L, buffer.bytesInUse().coerceAtLeast(0L))
+        assertEquals(6L, buffer.bytesInUse())
     }
 }
