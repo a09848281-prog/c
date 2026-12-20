@@ -464,13 +464,13 @@ internal object NightImageFilters {
         val uvSource = nv21.copyOfRange(uvStart, nv21.size)
         val chromaWidth = width / 2
         val chromaHeight = height / 2
+        val neighborOffsets = intArrayOf(-width, -2, 2, width)
+        val neighborYOffsets = intArrayOf(-2 * width, -2, 2, 2 * width)
         for (cy in 1 until chromaHeight - 1) {
             for (cx in 1 until chromaWidth - 1) {
                 val uvIndex = cy * width + cx * 2
                 val yIndex = (cy * 2) * width + cx * 2
                 val centerY = sourceY[yIndex].toInt() and 0xFF
-                val neighborOffsets = intArrayOf(-width, -2, 2, width)
-                val neighborYOffsets = intArrayOf(-2 * width, -2, 2, 2 * width)
 
                 for (channel in 0..1) {
                     val localIndex = uvIndex + channel
