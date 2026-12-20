@@ -134,7 +134,7 @@ internal class ZeroDceEnhancer(context: Context) : AutoCloseable {
         val square = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
         Canvas(square).apply {
             drawColor(Color.BLACK)
-            drawBitmap(inputImage, 0f, PADDING.toFloat(), Paint(Paint.FILTER_BITMAP))
+            drawBitmap(inputImage, 0f, PADDING.toFloat(), Paint(Paint.FILTER_BITMAP_FLAG))
         }
         inputImage.recycle()
 
