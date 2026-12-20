@@ -35,7 +35,7 @@ internal class DelayFrameBuffer(
     }
 
     @Synchronized
-    fun setEnhanced(timestampMs: Long, jpeg: ByteArray): Boolean {
+    fun setEnhanced(timestampMs: Long, jpeg: ByteArray, nowMs: Long = timestampMs): Boolean {
         if (jpeg.isEmpty()) return false
         val iterator = frames.descendingIterator()
         while (iterator.hasNext()) {
@@ -45,7 +45,7 @@ internal class DelayFrameBuffer(
                 bytesInUse -= previous?.size ?: 0
                 frame.enhancedJpeg = jpeg
                 bytesInUse += jpeg.size
-                prune(SystemClockCompat.elapsedRealtime())
+                prune(nowMs)
                 return frames.contains(frame)
             }
             if (frame.timestampMs < timestampMs) break
@@ -107,7 +107,3 @@ internal class DelayFrameBuffer(
     }
 }
 
-/** Keeps the buffer independent from an Android clock in unit tests. */
-internal object SystemClockCompat {
-    fun elapsedRealtime(): Long = android.os.SystemClock.elapsedRealtime()
-}
