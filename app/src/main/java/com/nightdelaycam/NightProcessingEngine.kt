@@ -142,7 +142,7 @@ internal class ZeroDceEnhancer(context: Context) : AutoCloseable {
             drawColor(Color.BLACK)
             drawBitmap(inputImage, 0f, PADDING.toFloat(), Paint(Paint.FILTER_BITMAP_FLAG))
         }
-        inputImage.recycle()
+        if (inputImage !== source) inputImage.recycle()
 
         val pixels = IntArray(SIZE * SIZE)
         square.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
@@ -177,7 +177,7 @@ internal class ZeroDceEnhancer(context: Context) : AutoCloseable {
         val modelLarge = Bitmap.createScaledBitmap(modelSmall, source.width, source.height, true)
         val sourceLowLarge = Bitmap.createScaledBitmap(sourceSmall, source.width, source.height, true)
         modelSmall.recycle()
-        sourceSmall.recycle()
+        if (sourceSmall !== source) sourceSmall.recycle()
 
         val pixelCount = source.width * source.height
         val originalPixels = IntArray(pixelCount)
