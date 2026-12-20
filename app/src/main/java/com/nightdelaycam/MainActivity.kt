@@ -785,15 +785,30 @@ class MainActivity : android.app.Activity() {
                     val posted = frameHandler?.post {
                         try {
                             if (cameraWanted) {
-                                val jpeg = nv21ToJpeg(frameBytes, width, height)
-                                if (jpeg != null) {
-                                    val accepted = frameBuffer.add(
-                                        DelayFrameBuffer.Frame(captureTimestampMs, jpeg),
-                                        nowMs = SystemClock.elapsedRealtime()
+                                val originalJpeg = nv21ToJpeg(
+                                    frameBytes, width, height, ORIGINAL_JPEG_QUALITY
+                                )
+                                val liftedNv21 = frameBytes.copyOf()
+                                try {
+                                    NightImageFilters.brightenNv21(liftedNv21, width, height)
+                                    val brightJpeg = nv21ToJpeg(
+                                        liftedNv21, width, height, ENHANCED_JPEG_QUALITY
                                     )
-                                    if (accepted) {
-                                        nightProcessor?.onCapturedFrame(captureTimestampMs, aiStrength)
+                                    if (originalJpeg != null && brightJpeg != null) {
+                                        val accepted = frameBuffer.add(
+                                            DelayFrameBuffer.Frame(
+                                                captureTimestampMs,
+                                                originalJpeg,
+                                                brightJpeg
+                                            ),
+                                            nowMs = SystemClock.elapsedRealtime()
+                                        )
+                                        if (accepted) {
+                                            nightProcessor?.onCapturedFrame(captureTimestampMs, aiStrength)
+                                        }
                                     }
+                                } finally {
+                                    liftedNv21.fill(0)
                                 }
                             }
                         } catch (_: OutOfMemoryError) {
@@ -1094,11 +1109,16 @@ class MainActivity : android.app.Activity() {
         return nv21
     }
 
-    private fun nv21ToJpeg(nv21: ByteArray, width: Int, height: Int): ByteArray? {
+    private fun nv21ToJpeg(
+        nv21: ByteArray,
+        width: Int,
+        height: Int,
+        quality: Int = JPEG_QUALITY
+    ): ByteArray? {
         if (nv21.size < width * height * 3 / 2) return null
         val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
         return ByteArrayOutputStream().use { stream ->
-            if (yuvImage.compressToJpeg(Rect(0, 0, width, height), JPEG_QUALITY, stream)) {
+            if (yuvImage.compressToJpeg(Rect(0, 0, width, height), quality, stream)) {
                 stream.toByteArray()
             } else null
         }
